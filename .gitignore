@@ -1,0 +1,12 @@
+﻿client/.idea
+client/.gitignore
+server/.vscode
+server/cmake_install.cmake
+server/CMakeCache.txt
+server/Dokumentace.pdf
+server/Makefile
+server/server.log
+server/TicTacToeServer
+server/CMakeFiles
+client/logs
+client/target/
