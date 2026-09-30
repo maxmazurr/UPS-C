@@ -49,11 +49,3 @@ string User::toString() {
 
         return ss.str();
 }
-
-string User::toStringWithPassword() {
-    stringstream ss;
-
-    ss << "[" << login <<";" << password << ";" << name << "]";
-
-    return ss.str();
-}

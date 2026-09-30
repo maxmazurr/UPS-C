@@ -18,12 +18,16 @@ class Lobby;
  * so that multiple parallel games can be easily distinguished in logs.
  */
 class TicTacToeGame {
+public:
+    static constexpr int BOARD_SIZE = 10;
+    static constexpr int WIN_LENGTH = 5;
+
 private:
     std::weak_ptr<Lobby> lobby;          ///< Weak reference to the parent lobby (non-owning)
     int lobbyIndex = -1;                 ///< Cached lobby index for identification
     std::string lobbyName = "Unknown";   ///< Cached lobby name for identification in logs
 
-    std::array<std::array<char, 3>, 3> board{};  ///< 3x3 board: 'X', 'O', or ' ' (empty)
+    std::array<std::array<char, BOARD_SIZE>, BOARD_SIZE> board{};  ///< 'X', 'O', or ' '
     char currentTurn = 'X';                      ///< Symbol of the player whose turn it is
     bool isActive = false;                       ///< True if the game is currently in progress
     bool isPaused = false;
@@ -94,12 +98,7 @@ public:
      */
     void switchTurn();
 
-    /**
-     * @brief Serializes the current board state into a comma-separated string.
-     * Example output: "X,O,_,_,X,_,_,O,X"
-     * @return A string representing the board state.
-     */
-    std::string serializeBoard() const;
+    const std::array<std::array<char, BOARD_SIZE>, BOARD_SIZE>& getBoard() const { return board; }
 
     /**
      * @brief Returns whether the game is currently active.

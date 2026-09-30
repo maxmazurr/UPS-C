@@ -1,6 +1,7 @@
 #include "LobbyManager.hpp"
 #include "Constants.hpp"
 #include "ClientManager.hpp"
+#include "ClientConnection.hpp"
 #include "Utils.hpp"
 #include "Logger.hpp"
 #include "TicTacToeGame.hpp"
@@ -8,15 +9,12 @@
 #include <sstream>
 #include <algorithm>
 
-using std::lock_guard;
-using std::mutex;
 using std::ostringstream;
 using std::string;
 using std::make_shared;
 using std::to_string;
 
 void LobbyManager::createLobby(int count, const string& namePrefix) {
-    lock_guard<mutex> lock(lobbyMutex);
 
     for (int i = 1; i <= count; ++i) {
         string name = namePrefix + to_string(i);
@@ -36,7 +34,6 @@ string LobbyManager::addPlayerToLobby(const string& opcode,
     std::shared_ptr<Lobby> targetLobby;
 
     {
-        lock_guard<mutex> lock(lobbyMutex);
         auto it = lobbies.find(lobbyName);
         if (it == lobbies.end()) {
             Logger::instance().warn("Lobby not found: " + lobbyName);
@@ -46,7 +43,6 @@ string LobbyManager::addPlayerToLobby(const string& opcode,
     }
 
     {
-        lock_guard<mutex> lock(lobbyMutex);
         for (const auto& [_, lobby] : lobbies) {
             for (const auto& wp : lobby->getPlayers()) {
                 if (auto existing = wp.lock()) {
@@ -67,7 +63,6 @@ string LobbyManager::addPlayerToLobby(const string& opcode,
     Logger::instance().info("[LobbyManager]: Player added to lobby: " + lobbyName);
 
     targetLobby->setState(LobbyState::WAITING);
-    targetLobby->clearReady();
 
     return generatePositiveResponse(opcode, JOIN_OK);
 }
@@ -79,7 +74,6 @@ string LobbyManager::removePlayerFromLobby(const string& opcode,
     shared_ptr<Lobby> targetLobby;
 
     {
-        lock_guard<mutex> lock(lobbyMutex);
         auto it = lobbies.find(lobbyName);
         if (it == lobbies.end()) {
             Logger::instance().warn("Lobby not found: " + lobbyName);
@@ -88,29 +82,44 @@ string LobbyManager::removePlayerFromLobby(const string& opcode,
         targetLobby = it->second;
     }
 
-    int before = targetLobby->getPlayerCount();
-    targetLobby->removePlayer(session);
-    int after  = targetLobby->getPlayerCount();
-
-    if (before == after) {
+    auto players = targetLobby->getPlayers();
+    bool member = false;
+    for (const auto& weak : players)
+        if (weak.lock() == session) member = true;
+    if (!member) {
         Logger::instance().warn("User not in lobby: " + lobbyName);
         return generateNegativeResponse(opcode, USER_NOT_IN_LOBBY);
     }
 
-    targetLobby->setState(LobbyState::WAITING);
-    targetLobby->clearReady();
+    auto game = targetLobby->getGame();
+    if (game && game->getIsActive()) {
+        int index = 0;
+        for (const auto& weak : players) {
+            auto player = weak.lock();
+            if (!player) continue;
+            if (player != session) {
+                auto user = player->getUser();
+                auto client = player->getClient().lock();
+                if (user && user->isOnline() && client) {
+                    client->queueMessage(generatePositiveResponse(OPCODE_GAME, OPP_DISCONNECTED));
+                    const char symbol = index == 0 ? PLAYER_SYMBOL_X : PLAYER_SYMBOL_O;
+                    const string payload = string(GAME_ACTION_END) + MESSAGE_DELIMITER +
+                        GAME_RESULT_WIN + MESSAGE_DELIMITER + string(1, symbol);
+                    client->queueMessage(generateGameMessage(OPCODE_GAME, payload));
+                }
+            }
+            ++index;
+        }
+    }
+
+    targetLobby->resetGame();
 
     Logger::instance().info("Player removed from lobby: " + lobbyName);
     return generatePositiveResponse(opcode, LEAVE_OK);
 }
 
-string LobbyManager::toString(bool shouldBeLocked)
+string LobbyManager::toString()
 {
-    if (shouldBeLocked) {
-        lock_guard<mutex> lock(lobbyMutex);
-        return toString(false);
-    }
-
     ostringstream out;
 
     if (!lobbies.empty()) {
@@ -130,7 +139,6 @@ string LobbyManager::toString(bool shouldBeLocked)
 
 shared_ptr<Lobby> LobbyManager::findLobbyByPlayer(const shared_ptr<UserSession>& session)
 {
-    lock_guard<mutex> lock(lobbyMutex);
 
     for (auto& [name, lobby] : lobbies) {
         for (auto& weak : lobby->getPlayers()) {
@@ -143,17 +151,15 @@ shared_ptr<Lobby> LobbyManager::findLobbyByPlayer(const shared_ptr<UserSession>&
     return nullptr;
 }
 
-unordered_map<string, shared_ptr<Lobby>>& LobbyManager::getLobbies() {
-    return lobbies;
-}
+
 
 void LobbyManager::tick(ClientManager& clientManager) {
-    lock_guard<mutex> lock(lobbyMutex);
 
     for (auto& [name, lobby] : lobbies) {
         if (lobby->shouldStartGame()) {
             Logger::instance().info("Tick: starting game in lobby: " + name);
             lobby->startGame(clientManager);
+            clientManager.broadcastLobbyList(*this);
         }
     }
 }
@@ -163,139 +169,41 @@ void LobbyManager::handlePlayerDisconnectedFinal(
     const std::shared_ptr<UserSession>& session,
     ClientManager& clientManager)
 {
-    if (!session)
-        return;
-
+    if (!session) return;
     auto user = session->getUser();
-    if (!user)
-        return;
+    if (!user) return;
 
-    std::string login = user->getLogin();
-
-    Logger::instance().warn(
-        "[DISCONNECT_FINAL] Handling final disconnect for user '" + login + "'"
-    );
-
+    const string login = user->getLogin();
     auto lobby = findLobbyByPlayer(session);
-
-    if (!lobby) {
-        Logger::instance().info(
-            "[DISCONNECT_FINAL] User '" + login + "' is not in any lobby. Nothing to clean."
-        );
-        return;
-    }
+    if (!lobby) return;
 
     auto game = lobby->getGame();
-
-    if (!game || !game->getIsActive()) {
-
-        Logger::instance().info(
-            "[DISCONNECT_FINAL] User '" + login +
-            "' was in a lobby but not in an active game → removing from lobby."
-        );
-
-        lobby->removePlayer(session);
-        clientManager.broadcastLobbyList(*this);
-        return;
-    }
-
-    std::shared_ptr<UserSession> alivePlayer = nullptr;
-    std::shared_ptr<UserSession> deadPlayer  = session;
-
-    for (auto& wp : lobby->getPlayers()) {
-        auto s = wp.lock();
-        if (!s) continue;
-
-        if (s == session)
-            continue; 
-
-        if (!s->getClient().expired()) {
-            alivePlayer = s;
-        }
-    }
-
-    if (!alivePlayer) {
-
-        Logger::instance().warn(
-            "[DISCONNECT_FINAL] Both players offline in lobby '" +
-            lobby->getName() + "'. Resetting game."
-        );
-
-        lobby->resetGame();
-        lobby->removePlayer(session);
-
-        for (auto& wp : lobby->getPlayers()) {
-            if (auto s = wp.lock()) {
-                if (s->getClient().expired()) {
-                    lobby->removePlayer(s);
+    const auto players = lobby->getPlayers();
+    int index = 0;
+    for (const auto& weak : players) {
+        auto player = weak.lock();
+        if (!player) continue;
+        if (player != session) {
+            auto opponent = player->getUser();
+            if (opponent && opponent->isOnline() && !player->getClient().expired()) {
+                const string opponentLogin = opponent->getLogin();
+                clientManager.sendMessageToUser(
+                    opponentLogin, generatePositiveResponse(OPCODE_GAME, OPP_DISCONNECTED));
+                if (game && game->getIsActive()) {
+                    const char symbol = index == 0 ? PLAYER_SYMBOL_X : PLAYER_SYMBOL_O;
+                    const string payload = string(GAME_ACTION_END) + MESSAGE_DELIMITER +
+                        GAME_RESULT_WIN + MESSAGE_DELIMITER + string(1, symbol);
+                    clientManager.sendMessageToUser(
+                        opponentLogin, generateGameMessage(OPCODE_GAME, payload));
                 }
             }
         }
-
-        clientManager.broadcastLobbyList(*this);
-        return;
-    }
-
-    auto aliveUser = alivePlayer->getUser();
-    string aliveLogin = aliveUser ? aliveUser->getLogin() : "<unknown>";
-
-    {
-        std::string notify =
-            generatePositiveResponse(OPCODE_GAME, OPP_DISCONNECTED);
-
-        Logger::instance().info(
-            "[DISCONNECT_FINAL] Sending OPP_DISCONNECTED to '" +
-            aliveLogin + "' (opponent '" + login + "' permanently offline)."
-        );
-
-        clientManager.sendMessageToUser(aliveLogin, notify);
-    }
-
-    char winnerSymbol = '?';
-    int idx = 0;
-
-    for (auto& wp : lobby->getPlayers()) {
-        auto s = wp.lock();
-        if (!s || !s->getUser()) continue;
-
-        if (s->getUser()->getLogin() == aliveLogin)
-            winnerSymbol = (idx == 0 ? PLAYER_SYMBOL_X : PLAYER_SYMBOL_O);
-
-        idx++;
-    }
-
-    if (winnerSymbol == '?') {
-
-        Logger::instance().error(
-            "[DISCONNECT_FINAL] Cannot determine winner symbol for '" + aliveLogin + "'"
-        );
-
-    } else {
-
-    string payload = std::string(GAME_ACTION_END)
-                        + MESSAGE_DELIMITER
-                        + GAME_RESULT_WIN
-                        + MESSAGE_DELIMITER
-                        + std::string(1, winnerSymbol);
-
-    string msg = generateGameMessage(OPCODE_GAME, payload);
-
-        Logger::instance().info(
-            "[DISCONNECT_FINAL] Sending WIN notification to '" +
-            aliveLogin + "' (opponent '" + login + "' timed out permanently)."
-        );
-
-        clientManager.sendMessageToUser(aliveLogin, msg);
+        ++index;
     }
 
     lobby->resetGame();
-    lobby->removePlayer(session);
-
     clientManager.broadcastLobbyList(*this);
-
-    Logger::instance().info(
-        "[DISCONNECT_FINAL] Cleanup completed for user '" + login + "'."
-    );
+    Logger::instance().info("[DISCONNECT_FINAL] Returned room members to lobby after '" + login + "' expired");
 }
 
 

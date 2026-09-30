@@ -87,11 +87,7 @@ public:
      */
     string toString();
 
-    /**
-     * @brief Method to convert user information to a string representation including the password.
-     * @return A string representation of the user including the password.
-     */
-    string toStringWithPassword();
+
 
 };
 

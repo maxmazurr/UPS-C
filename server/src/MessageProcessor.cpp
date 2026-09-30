@@ -11,17 +11,33 @@
 #include <vector>
 #include <string>
 #include <memory>
+#include <algorithm>
 
 using std::string;
 using std::shared_ptr;
 using std::vector;
+
+namespace {
+bool validField(const string& value, size_t limit) {
+    return !value.empty() && value.size() <= limit && value == trim(value) &&
+        std::all_of(value.begin(), value.end(), [](unsigned char c) {
+            return c >= 32 && c <= 126 && c != '[' && c != ']' && c != ',';
+        });
+}
+}
 
 string MessageProcessor::processMessage(const string& opcode,
                                         const string& message,
                                         shared_ptr<ClientConnection>& client,
                                         ClientManager& clientManager,
                                         LobbyManager& lobbyManager) {
-    string op = trim(opcode);
+    const string& op = opcode;
+    if (std::any_of(message.begin(), message.end(), [](unsigned char c) { return c < 32 || c == 127; }))
+        return generateNegativeResponse(op, INVALID_MESSAGE_FORMAT);
+
+    if ((op == OPCODE_LOBBY_LIST || op == OPCODE_JOIN || op == OPCODE_LEAVE) &&
+        !client->allowLobbyAction())
+        return generateNegativeResponse(op, "RATE_LIMITED");
 
     if (op == OPCODE_REGISTER) return processRegister(op, message, client, clientManager);
     if (op == OPCODE_LOGIN) return processLogin(op, message, client, clientManager, lobbyManager);
@@ -42,10 +58,12 @@ string MessageProcessor::processRegister(const string& opcode,
                                          const string& message,
                                          shared_ptr<ClientConnection>& client,
                                          ClientManager& clientManager) {
-    Logger::instance().info("Processing REGISTER message: " + message);
+    if (!client->getSession().expired()) return generateNegativeResponse(opcode, USER_ALREADY_LOGGED_IN);
+    Logger::instance().info("Processing REGISTER message");
 
     auto parts = splitMessage(message, MESSAGE_DELIMITER);
-    if (parts.size() != 3 || !areAllComponentsValid(parts)) {
+    if (parts.size() != 3 || !validField(parts[0], 32) ||
+        !validField(parts[1], 128) || !validField(parts[2], 64)) {
         Logger::instance().warn("Invalid REGISTER format");
         return generateNegativeResponse(opcode, INVALID_MESSAGE_FORMAT);
     }
@@ -55,7 +73,7 @@ string MessageProcessor::processRegister(const string& opcode,
     const string& name = parts[2];
 
     Logger::instance().info("Register request: " + login + " (" + name + ")");
-    return clientManager.registerUser(opcode, login, password, name);
+    return clientManager.registerUser(opcode, login, password, name, *client);
 }
 
 // ============================================================================
@@ -67,7 +85,7 @@ string MessageProcessor::processLogin(const string& opcode,
                                       ClientManager& clientManager,
                                       LobbyManager& lobbyManager) {
     auto parts = splitMessage(message, MESSAGE_DELIMITER);
-    if (parts.size() != 2) {
+    if (parts.size() != 2 || !validField(parts[0], 32) || !validField(parts[1], 128)) {
         Logger::instance().warn("Invalid LOGIN format");
         return generateNegativeResponse(opcode, INVALID_MESSAGE_FORMAT);
     }
@@ -87,19 +105,13 @@ string MessageProcessor::processLobbyList(const string& opcode,
                                           const string& message,
                                           shared_ptr<ClientConnection>& client,
                                           LobbyManager& lobbyManager) {
-    (void)message;
+    if (!message.empty()) return generateNegativeResponse(opcode, INVALID_MESSAGE_FORMAT);
 
     if (!ensureAuthorized(client, opcode)) {
         return generateNegativeResponse(opcode, UNAUTHORIZED);
     }
 
-    auto session = client->getSession().lock();
-    auto user = session->getUser();
-
-    Logger::instance().info("User '" + user->getLogin() + "' requested lobby list.");
-
     string lobbyList = lobbyManager.toString();
-    Logger::instance().info("LobbyList: " + lobbyList);
 
     return generatePositiveResponse(opcode, lobbyList);
 }
@@ -115,7 +127,7 @@ string MessageProcessor::processJoinLobby(const string& opcode,
                                           LobbyManager& lobbyManager)
 {
     auto parts = splitMessage(message, MESSAGE_DELIMITER);
-    if (parts.size() != 1 || !areAllComponentsValid(parts)) {
+    if (parts.size() != 1 || !validField(parts[0], 16)) {
         Logger::instance().warn("Invalid JOIN_LOBBY format: " + message);
         return generateNegativeResponse(opcode, INVALID_MESSAGE_FORMAT);
     }
@@ -136,9 +148,17 @@ string MessageProcessor::processJoinLobby(const string& opcode,
 
     string result = lobbyManager.addPlayerToLobby(opcode, lobbyName, session, clientManager);
 
-    if (result.find("JOIN_OK") != string::npos) {
+    if (result == generatePositiveResponse(opcode, JOIN_OK)) {
         Logger::instance().info("Player joined lobby successfully, broadcasting new lobby list...");
+        client->queueMessage(result);
+        if (auto lobby = lobbyManager.findLobbyByPlayer(session)) {
+            for (const auto& weakPlayer : lobby->getPlayers()) {
+                if (auto player = weakPlayer.lock())
+                    clientManager.sendRoomState(player, lobby);
+            }
+        }
         clientManager.broadcastLobbyList(lobbyManager);
+        return "";
     }
 
     return result;
@@ -153,7 +173,7 @@ string MessageProcessor::processLeaveLobby(const string& opcode,
                                            ClientManager& clientManager,
                                            LobbyManager& lobbyManager) {
     auto parts = splitMessage(message, MESSAGE_DELIMITER);
-    if (parts.size() != 1 || !areAllComponentsValid(parts)) {
+    if (parts.size() != 1 || !validField(parts[0], 16)) {
         Logger::instance().warn("Invalid LEAVE_LOBBY format: " + message);
         return generateNegativeResponse(opcode, INVALID_MESSAGE_FORMAT);
     }
@@ -172,7 +192,7 @@ string MessageProcessor::processLeaveLobby(const string& opcode,
 
     string result = lobbyManager.removePlayerFromLobby(opcode, lobbyName, session);
 
-    if (result.find("LEAVE_OK") != string::npos) {
+    if (result == generatePositiveResponse(opcode, LEAVE_OK)) {
         Logger::instance().info("Player left lobby successfully, broadcasting new lobby list...");
         clientManager.broadcastLobbyList(lobbyManager);
     }
@@ -196,7 +216,7 @@ string MessageProcessor::processGameAction(const string& opcode,
         return generateNegativeResponse(opcode, INVALID_MESSAGE_FORMAT);
     }
 
-    string subtype = trim(parts[0]);
+    const string& subtype = parts[0];
     Logger::instance().info("Processing GAME_ACTION subtype: " + subtype);
 
     if (subtype == GAME_ACTION_READY) {
@@ -219,18 +239,12 @@ string MessageProcessor::processPing(const string& opcode,
                                      const string& message,
                                      shared_ptr<ClientConnection>& client)
 {
-    string trimmed = trim(message);
-    if (!trimCompare(trimmed, PING_CMD)) {
+    if (message != PING_CMD) {
         Logger::instance().warn("Invalid PING format: " + message);
         return generateNegativeResponse(opcode, INVALID_PING_FORMAT);
     }
 
-    if (auto session = client->getSession().lock()) {
-        session->updateLastSeen();
-        Logger::instance().info("PING received from user: " + session->getUser()->getLogin());
-    } else {
-        Logger::instance().info("PING received from unauthenticated client");
-    }
+    (void)client; // Activity is recorded once by the frame dispatcher.
 
     return generatePositiveResponse(opcode, PONG_CMD);
 }
@@ -246,7 +260,8 @@ bool MessageProcessor::ensureAuthorized(shared_ptr<ClientConnection>& client, co
     }
 
     auto user = session->getUser();
-    if (!user || !user->isOnline()) {
+    if (!user || !user->isOnline() || session->getState() != ConnectionState::ONLINE ||
+        session->getClient().lock() != client) {
         Logger::instance().warn("Unauthorized request (no active user) for opcode " + opcode);
         return false;
     }

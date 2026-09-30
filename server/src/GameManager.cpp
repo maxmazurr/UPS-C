@@ -10,6 +10,7 @@
 #include "LobbyManager.hpp"
 
 #include <sstream>
+#include <charconv>
 
 using std::string;
 using std::shared_ptr;
@@ -17,9 +18,18 @@ using std::vector;
 using std::to_string;
 using std::ostringstream;
 
+namespace {
+bool parseMoveCoordinate(const string& value, int& coordinate) {
+    if (value.empty()) return false;
+    const char* begin = value.data();
+    const auto parsed = std::from_chars(begin, begin + value.size(), coordinate);
+    return parsed.ec == std::errc{} && parsed.ptr == begin + value.size();
+}
+}
+
 std::string GameManager::handlePlayerReady(const string& opcode,
                                            shared_ptr<ClientConnection>& client,
-                                           ClientManager& /*clientManager*/,
+                                           ClientManager& clientManager,
                                            LobbyManager& lobbyManager,
                                            const vector<string>& parts)
 {
@@ -38,7 +48,20 @@ std::string GameManager::handlePlayerReady(const string& opcode,
     if (!lobby)
         return generateNegativeResponse(opcode, LOBBY_NOT_FOUND);
 
+    if (lobby->getGame() || lobby->getState() != LobbyState::WAITING)
+        return generateNegativeResponse(opcode, GAME_ALREADY_STARTED);
+
+    const bool readinessChanged = !lobby->isReady(user->getLogin());
     lobby->markReady(user->getLogin());
+
+    if (readinessChanged) {
+        for (const auto& weakPlayer : lobby->getPlayers()) {
+            auto opponent = weakPlayer.lock();
+            if (!opponent || opponent == session) continue;
+            clientManager.sendRoomState(opponent, lobby);
+            break;
+        }
+    }
 
     Logger::instance().info(
         "Player marked READY in lobby [" + lobby->getName() + "]: " + user->getLogin()
@@ -51,6 +74,7 @@ void GameManager::startGameForLobby(const string& opcode,
                                     shared_ptr<Lobby> lobby,
                                     ClientManager& clientManager)
 {
+    if (!lobby || !lobby->isFull() || lobby->hasDisconnectedPlayers()) return;
     Logger::instance().info("[GameManager] startGameForLobby for lobby=" + lobby->getName());
 
     auto game = lobby->getGame();
@@ -118,14 +142,12 @@ string GameManager::handleGameMove(const string& opcode,
 
     int row = -1;
     int col = -1;
-    try {
-        row = std::stoi(trim(parts[1]));
-        col = std::stoi(trim(parts[2]));
-    } catch (...) {
+    if (!parseMoveCoordinate(parts[1], row) || !parseMoveCoordinate(parts[2], col)) {
         return generateNegativeResponse(opcode, INVALID_MESSAGE_FORMAT);
     }
 
-    if (row < 0 || row > 2 || col < 0 || col > 2) {
+    if (row < 0 || row >= TicTacToeGame::BOARD_SIZE ||
+        col < 0 || col >= TicTacToeGame::BOARD_SIZE) {
         return generateNegativeResponse(opcode, INVALID_MOVE);
     }
 
@@ -141,6 +163,15 @@ string GameManager::handleGameMove(const string& opcode,
 
     if (!game->getIsActive()) {
         return generateNegativeResponse(opcode, GAME_NOT_STARTED);
+    }
+    if (game->getIsPaused()) {
+        return generateNegativeResponse(opcode, GAME_NOT_STARTED);
+    }
+
+    auto activeClient = session->getClient().lock();
+    if (!activeClient || activeClient != client ||
+        session->getState() != ConnectionState::ONLINE) {
+        return generateNegativeResponse(opcode, SESSION_EXPIRED);
     }
 
     char playerSymbol = '?';
@@ -209,6 +240,7 @@ string GameManager::handleGameMove(const string& opcode,
 
         clientManager.broadcastToLobby(lobby, msg);
         lobby->resetGame();
+        clientManager.broadcastLobbyList(lobbyManager);
         return ack;
     }
 
@@ -221,6 +253,7 @@ string GameManager::handleGameMove(const string& opcode,
 
         clientManager.broadcastToLobby(lobby, msg);
         lobby->resetGame();
+        clientManager.broadcastLobbyList(lobbyManager);
         return ack;
     }
 
@@ -293,35 +326,14 @@ void GameManager::restoreGameStateForPlayer(
         );
     }
 
-    string boardStr = game->serializeBoard(); // X,O,_,_,X,_,_,O,X
-
-    std::vector<string> cells;
-    std::stringstream ss(boardStr);
-    string cell;
-    while (std::getline(ss, cell, ',')) {
-        cells.push_back(cell);
-    }
-
-    if (cells.size() != 9) {
-        Logger::instance().warn("[GameManager] restoreGame: board size invalid");
-        return;
-    }
-
-    int k = 0;
-    for (int row = 0; row < 3; row++) {
-        for (int col = 0; col < 3; col++, k++) {
-
-            if (cells[k] == "_")
-                continue;
-
-            string payload = string(GAME_ACTION_UPDATE)
-                           + MESSAGE_DELIMITER + std::to_string(row)
-                           + MESSAGE_DELIMITER + std::to_string(col)
-                           + MESSAGE_DELIMITER + cells[k];
-
-            string msg = generateGameMessage(OPCODE_GAME, payload);
-
-            clientManager.sendMessageToUser(login, msg);
+    const auto& board = game->getBoard();
+    for (int row = 0; row < TicTacToeGame::BOARD_SIZE; ++row) {
+        for (int col = 0; col < TicTacToeGame::BOARD_SIZE; ++col) {
+            if (board[row][col] == ' ') continue;
+            const string payload = string(GAME_ACTION_UPDATE) + MESSAGE_DELIMITER +
+                to_string(row) + MESSAGE_DELIMITER + to_string(col) +
+                MESSAGE_DELIMITER + board[row][col];
+            clientManager.sendMessageToUser(login, generateGameMessage(OPCODE_GAME, payload));
         }
     }
 

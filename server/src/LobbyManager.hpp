@@ -6,11 +6,9 @@
 
 #include <unordered_map>
 #include <string>
-#include <mutex>
 #include <memory>
 
 using std::unordered_map;
-using std::mutex;
 using std::string;
 using std::shared_ptr;
 
@@ -25,7 +23,6 @@ class ClientManager;
 class LobbyManager {
 private:
     unordered_map<string, shared_ptr<Lobby>> lobbies; ///< Map of lobbies indexed by name
-    mutable mutex lobbyMutex;                          ///< Synchronization guard for lobbies
 
 public:
     /**
@@ -70,10 +67,9 @@ public:
     /**
      * @brief Returns string representation of all lobbies.
      *
-     * @param shouldBeLocked Whether to acquire mutex before reading.
      * @return Lobby list representation.
      */
-    string toString(bool shouldBeLocked = true);
+    string toString();
 
     /**
      * @brief Finds the lobby containing the given player session.
@@ -83,12 +79,7 @@ public:
      */
     shared_ptr<Lobby> findLobbyByPlayer(const shared_ptr<UserSession>& session);
 
-    /**
-     * @brief Returns reference to internal lobby map.
-     *
-     * @return Map of lobbies.
-     */
-    unordered_map<string, shared_ptr<Lobby>>& getLobbies();
+
 
     /**
      * @brief Periodic lobby update.

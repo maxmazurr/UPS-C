@@ -7,11 +7,9 @@
 #include <unordered_map>
 #include <string>
 #include <list>
-#include <mutex>
 #include <memory>
 
 using std::string;
-using std::mutex;
 using std::shared_ptr;
 using std::list;
 using std::unordered_map;
@@ -22,9 +20,10 @@ class Lobby;
 
 /**
  * @brief Central manager for connected clients, users and sessions.
+ * All state is accessed exclusively by the server's single poll loop.
  *
  */
-class ClientManager : public std::enable_shared_from_this<ClientManager> {
+class ClientManager {
 public:
     explicit ClientManager(size_t maxPlayers);
 
@@ -33,9 +32,12 @@ private:
     unordered_map<string, shared_ptr<User>> users;           ///< Registered users indexed by login.
     unordered_map<string, shared_ptr<UserSession>> sessions; ///< Active user sessions indexed by login.
     size_t maxPlayers;
+    unordered_map<string, std::chrono::steady_clock::time_point> pendingRegistrations;
+    void expireRegistrations();
+    bool lobbyListDirty = false;
+    std::chrono::steady_clock::time_point nextLobbyBroadcast{};
 
 public:
-    ClientManager() = default;
 
     /**
      * @brief Registers a new client connection.
@@ -49,11 +51,12 @@ public:
     shared_ptr<ClientConnection> addClient(int socket, const string& address);
 
     /**
-     * @brief Returns a reference to the list of connected clients.
+     * @brief Returns a snapshot of connected clients for safe removal during iteration.
      *
      * @return List of active client connections.
      */
-    list<shared_ptr<ClientConnection>>& getClients();
+    list<shared_ptr<ClientConnection>> getClientsSnapshot();
+    void removeClient(const shared_ptr<ClientConnection>& client);
 
     /**
      * @brief Registers a new user.
@@ -70,7 +73,8 @@ public:
     string registerUser(const string& opcode,
                         const string& login,
                         const string& password,
-                        const string& name);
+                        const string& name,
+                        ClientConnection& client);
 
     /**
      * @brief Handles user login and session creation.
@@ -97,6 +101,8 @@ public:
      * @param lobbyManager Lobby manager providing lobby state.
      */
     void broadcastLobbyList(LobbyManager& lobbyManager);
+    void flushLobbyList(LobbyManager& lobbyManager);
+    void sendRoomState(const shared_ptr<UserSession>& session, const shared_ptr<Lobby>& lobby);
 
     /**
      * @brief Sends a message to a specific user by login.
@@ -126,10 +132,13 @@ public:
     void onClientDisconnect(const shared_ptr<ClientConnection>& client,
                             LobbyManager& lobbyManager);
 
+    /** Applies the 30/60/120-second idle and disconnect lifecycle. */
+    void checkSessionTimeouts(LobbyManager& lobbyManager);
+
     /**
      * @brief Returns a snapshot copy of all active sessions.
      *
-     * Used for safe iteration without holding internal locks.
+     * Used for safe iteration while allowing removals during iteration.
      *
      * @return Map of user sessions indexed by login.
      */
@@ -144,7 +153,6 @@ public:
      */
     void removeSession(const string& login);
 
-    mutex client_mutex; ///< Synchronization guard for clients, users and sessions.
 };
 
 #endif // SERVER_CLIENTMANAGER_HPP

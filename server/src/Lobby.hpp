@@ -2,7 +2,6 @@
 #define SERVER_LOBBY_HPP
 
 #include <list>
-#include <mutex>
 #include <string>
 #include <memory>
 #include <unordered_set>
@@ -13,7 +12,6 @@ using std::string;
 using std::list;
 using std::shared_ptr;
 using std::weak_ptr;
-using std::mutex;
 
 class TicTacToeGame;
 class ClientManager;
@@ -42,7 +40,6 @@ private:
 
     list<weak_ptr<UserSession>> players; ///< Players currently in the lobby
     shared_ptr<TicTacToeGame> game;      ///< Active game instance (if any)
-    mutable mutex lobbyMutex;            ///< Synchronization guard
 
     LobbyState state = LobbyState::WAITING; ///< Current lobby state
     std::unordered_set<string> readyPlayers; ///< Set of ready player logins
@@ -109,7 +106,7 @@ public:
     void startGame(ClientManager& clientManager);
 
     /**
-     * @brief Resets current game and returns lobby to waiting state.
+     * @brief Clears the game and returns all room members to the general lobby.
      */
     void resetGame();
 
@@ -144,11 +141,7 @@ public:
      */
     bool isReady(const string& login) const;
 
-    /**
-     * @brief Checks whether all players are ready.
-     * @return True if all players are ready.
-     */
-    bool allReady() const;
+
 
     /**
      * @brief Clears readiness state for all players.

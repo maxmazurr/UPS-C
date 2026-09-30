@@ -5,6 +5,7 @@
 #include <sstream>
 #include <iomanip>
 #include <algorithm>
+#include <stdexcept>
 
 using std::string;
 using std::vector;
@@ -43,15 +44,18 @@ bool trimCompare(const string& lhs, const string& rhs) {
 
 vector<string> splitMessage(const string& message, char delimiter) {
     vector<string> parts;
-    stringstream ss(message);
-    string item;
-    while (std::getline(ss, item, delimiter)) {
-        parts.push_back(trim(item));
+    size_t start = 0;
+    for (;;) {
+        const size_t end = message.find(delimiter, start);
+        parts.push_back(message.substr(start, end == string::npos ? end : end - start));
+        if (end == string::npos) break;
+        start = end + 1;
     }
     return parts;
 }
 
 string generateHeader(int length) {
+    if (length < 0 || length > 9999) throw std::length_error("Payload exceeds four-digit frame length");
     stringstream ss;
     ss << setw(4) << setfill('0') << length;
     return ss.str();

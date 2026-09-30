@@ -9,14 +9,12 @@
 #include "TicTacToeGame.hpp"
 
 
-#include <mutex>
 #include <list>
 #include <string>
-#include <sys/socket.h>
+#include <algorithm>
+#include <unistd.h>
 
 using std::string;
-using std::mutex;
-using std::lock_guard;
 using std::make_shared;
 using std::shared_ptr;
 using std::list;
@@ -27,25 +25,37 @@ ClientManager::ClientManager(size_t maxPlayers)
     : maxPlayers(maxPlayers) {}
 
 shared_ptr<ClientConnection> ClientManager::addClient(int socket, const string& address) {
-    auto client = make_shared<ClientConnection>(socket, address);
-    client->setManager(shared_from_this());
+    shared_ptr<ClientConnection> client;
+    try {
+        client = make_shared<ClientConnection>(socket, address);
+    } catch (...) {
+        close(socket);
+        throw;
+    }
     {
-        lock_guard<mutex> lock(client_mutex);
         clients.push_back(client);
     }
     Logger::instance().info("Client added: " + address);
     return client;
 }
 
-list<shared_ptr<ClientConnection>>& ClientManager::getClients() {
+list<shared_ptr<ClientConnection>> ClientManager::getClientsSnapshot() {
     return clients;
+}
+
+void ClientManager::removeClient(const shared_ptr<ClientConnection>& client) {
+    clients.remove(client);
 }
 
 string ClientManager::registerUser(const string& opcode,
                                    const string& login,
                                    const string& password,
-                                   const string& name) {
-    lock_guard<mutex> lock(client_mutex);
+                                   const string& name,
+                                   ClientConnection& client) {
+
+    expireRegistrations();
+    if (client.registeredAccount)
+        return generateNegativeResponse(opcode, "REGISTRATION_LIMIT_REACHED");
 
     if (login.empty() || password.empty() || name.empty()) {
         Logger::instance().warn("Invalid registration data");
@@ -57,11 +67,30 @@ string ClientManager::registerUser(const string& opcode,
         return generateNegativeResponse(opcode, USER_ALREADY_EXISTS);
     }
 
+    if (users.size() >= std::max<size_t>(64, maxPlayers * 4)) {
+        Logger::instance().warn("Registration limit reached");
+        return generateNegativeResponse(opcode, "REGISTRATION_FULL");
+    }
+
     auto user = make_shared<User>(login, password, name);
     users.emplace(login, user);
+    pendingRegistrations.emplace(login, std::chrono::steady_clock::now());
+    client.registeredAccount = true;
 
     Logger::instance().info("User registered: " + user->toString());
     return generatePositiveResponse(opcode, REGISTER_OK);
+}
+
+void ClientManager::expireRegistrations() {
+    const auto now = std::chrono::steady_clock::now();
+    for (auto it = pendingRegistrations.begin(); it != pendingRegistrations.end();) {
+        if (now - it->second >= std::chrono::seconds(30)) {
+            users.erase(it->first);
+            it = pendingRegistrations.erase(it);
+        } else {
+            ++it;
+        }
+    }
 }
 
 
@@ -71,11 +100,14 @@ string ClientManager::loginUser(const string& opcode,
                                 shared_ptr<ClientConnection> client,
                                 LobbyManager& lobbyManager)
 {
+    checkSessionTimeouts(lobbyManager);
+    if (!client || client->remove || client->getClientSocket() < 0)
+        return "";
+
     shared_ptr<UserSession> targetSession;
     bool reconnect = false;
 
     {
-        lock_guard<mutex> lock(client_mutex);
 
         if (login.empty() || password.empty()) {
             Logger::instance().warn("Invalid login data (empty fields)");
@@ -93,6 +125,16 @@ string ClientManager::loginUser(const string& opcode,
         if (!trimCompare(password, user->getPassword())) {
             Logger::instance().warn("Invalid credentials for user: " + login);
             return generateNegativeResponse(opcode, INVALID_CREDENTIALS);
+        }
+
+        if (auto attachedSession = client->getSession().lock()) {
+            auto attachedUser = attachedSession->getUser();
+            if (!attachedUser || attachedUser->getLogin() != login) {
+                Logger::instance().warn("Connection attempted to switch login identity");
+                return generateNegativeResponse(
+                    opcode, USER_HAS_ALREADY_LOGGED_IN_VIA_ANOTHER_CLIENT);
+            }
+            return generatePositiveResponse(opcode, LOGIN_OK);
         }
 
         auto sit = sessions.find(login);
@@ -113,22 +155,9 @@ string ClientManager::loginUser(const string& opcode,
                 return generateNegativeResponse(opcode, USER_HAS_ALREADY_LOGGED_IN_VIA_ANOTHER_CLIENT);
             }
 
-            if (st == ConnectionState::SHORT_LOSS && diff <= SHORT_DISCONNECT_LIMIT_SECONDS)
+            if (st == ConnectionState::SHORT_LOSS || st == ConnectionState::LONG_LOSS)
             {
-                Logger::instance().info("Short reconnect for user " + login + " (offline " + to_string(diff) + " sec)");
-
-                existingSession->setClient(client);
-                client->setSession(existingSession);
-                existingSession->resetOnReconnect();
-                user->setOnline(true);
-
-                reconnect = true;
-                targetSession = existingSession;
-            }
-
-            else if (st == ConnectionState::LONG_LOSS && diff <= LONG_DISCONNECT_LIMIT_SECONDS)
-            {
-                Logger::instance().info("Long reconnect for user " + login + " (offline " + to_string(diff) + " sec)");
+                Logger::instance().info("Reconnect for user " + login + " (offline " + to_string(diff) + " sec)");
 
                 existingSession->setClient(client);
                 client->setSession(existingSession);
@@ -156,6 +185,7 @@ string ClientManager::loginUser(const string& opcode,
             newSession->setClient(client);
             client->setSession(newSession);
             sessions[login] = newSession;
+            pendingRegistrations.erase(login);
 
             user->setOnline(true);
             targetSession = newSession;
@@ -168,52 +198,107 @@ string ClientManager::loginUser(const string& opcode,
     {
         {
             string ok = generatePositiveResponse(opcode, LOGIN_OK);
-            int skt = client->getClientSocket();
-            send(skt, ok.c_str(), ok.size(), MSG_NOSIGNAL);
+            client->queueMessage(ok);
 
             Logger::instance().info("LOGIN_OK sent BEFORE RESTORE for reconnect user: " + login);
         }
 
         auto lobby = lobbyManager.findLobbyByPlayer(targetSession);
-        if (!lobby)
+        if (!lobby) {
+            client->queueMessage(generateGameMessage(
+                OPCODE_GAME, "STATE;-1;GENERAL;0;;0;NONE;WAITING"));
+            broadcastLobbyList(lobbyManager);
             return "";   
-
-        string opponentLogin;
-
-        for (auto& wp : lobby->getPlayers()) {
-            auto s = wp.lock();
-            if (!s) continue;
-
-            auto u = s->getUser();
-            if (!u) continue;
-
-            if (u->getLogin() != targetSession->getUser()->getLogin()) {
-                opponentLogin = u->getLogin();
-                break;
-            }
-        }
-
-        if (!opponentLogin.empty()) {
-            string msg = generatePositiveResponse(OPCODE_GAME, OPP_BACK);
-            sendMessageToUser(opponentLogin, msg);
-            Logger::instance().info("[RECONNECT] Sent OPP_BACK to opponent: " + opponentLogin);
         }
 
         lobby->resumeGameIfPossible();
+        sendRoomState(targetSession, lobby);
+
+        for (const auto& weakPlayer : lobby->getPlayers()) {
+            auto opponent = weakPlayer.lock();
+            auto opponentUser = opponent ? opponent->getUser() : nullptr;
+            if (!opponentUser || opponentUser->getLogin() == login) continue;
+            string msg = generatePositiveResponse(OPCODE_GAME, OPP_BACK);
+            sendMessageToUser(opponentUser->getLogin(), msg);
+            Logger::instance().info(
+                "[RECONNECT] Sent OPP_BACK to opponent: " + opponentUser->getLogin());
+            break;
+        }
+
         GameManager::restoreGameStateForPlayer(lobby, targetSession, *this);
+        broadcastLobbyList(lobbyManager);
 
         return "";
     }
 
-    return generatePositiveResponse(opcode, LOGIN_OK);
+    client->queueMessage(generatePositiveResponse(opcode, LOGIN_OK));
+    client->queueMessage(generateGameMessage(
+        OPCODE_GAME, "STATE;-1;GENERAL;0;;0;NONE;WAITING"));
+    return "";
 }
 
 
-void ClientManager::broadcastLobbyList(LobbyManager& lobbyManager) {
-    string lobbyList = lobbyManager.toString(true);
+void ClientManager::sendRoomState(const shared_ptr<UserSession>& session,
+                                  const shared_ptr<Lobby>& lobby) {
+    if (!session || !lobby) return;
+
+    auto client = session->getClient().lock();
+    auto selfUser = session->getUser();
+    if (!client || !selfUser || client->getClientSocket() < 0) return;
+
+    string opponentLogin;
+    shared_ptr<UserSession> opponentSession;
+    for (const auto& weakPlayer : lobby->getPlayers()) {
+        auto player = weakPlayer.lock();
+        auto user = player ? player->getUser() : nullptr;
+        if (!user || user->getLogin() == selfUser->getLogin()) continue;
+        opponentLogin = user->getLogin();
+        opponentSession = player;
+        break;
+    }
+
+    string opponentReady = "0";
+    string opponentStatus = "NONE";
+    if (opponentSession) {
+        opponentReady = lobby->isReady(opponentLogin) ? "1" : "0";
+        auto opponentUser = opponentSession->getUser();
+        if (opponentSession->getState() == ConnectionState::SHORT_LOSS)
+            opponentStatus = "SHORT_LOSS";
+        else if (opponentSession->getState() == ConnectionState::LONG_LOSS)
+            opponentStatus = "LONG_LOSS";
+        else if (opponentSession->getState() == ConnectionState::DISCONNECTED)
+            opponentStatus = "DISCONNECTED";
+        else if (opponentUser && opponentUser->isOnline() && !opponentSession->getClient().expired())
+            opponentStatus = "ONLINE";
+        else
+            opponentStatus = "SHORT_LOSS";
+    }
+
+    auto game = lobby->getGame();
+    string gameStatus = "WAITING";
+    if (game && game->getIsActive())
+        gameStatus = game->getIsPaused() ? "PAUSED" : "ACTIVE";
+    const string statePayload = string("STATE") + MESSAGE_DELIMITER +
+        to_string(lobby->getIndex()) + MESSAGE_DELIMITER + lobby->getName() + MESSAGE_DELIMITER +
+        (lobby->isReady(selfUser->getLogin()) ? "1" : "0") + MESSAGE_DELIMITER +
+        opponentLogin + MESSAGE_DELIMITER + opponentReady + MESSAGE_DELIMITER +
+        opponentStatus + MESSAGE_DELIMITER + gameStatus;
+    client->queueMessage(generateGameMessage(OPCODE_GAME, statePayload));
+}
+
+
+void ClientManager::broadcastLobbyList(LobbyManager&) {
+    lobbyListDirty = true;
+}
+
+void ClientManager::flushLobbyList(LobbyManager& lobbyManager) {
+    const auto now = std::chrono::steady_clock::now();
+    if (!lobbyListDirty || now < nextLobbyBroadcast) return;
+    lobbyListDirty = false;
+    nextLobbyBroadcast = now + std::chrono::milliseconds(250);
+    string lobbyList = lobbyManager.toString();
     string response = generatePositiveResponse(OPCODE_LOBBY_LIST, lobbyList);
 
-    lock_guard<mutex> lock(client_mutex);
     for (auto& client : clients) {
         if (!client) continue;
         auto session = client->getSession().lock();
@@ -221,14 +306,11 @@ void ClientManager::broadcastLobbyList(LobbyManager& lobbyManager) {
         auto user = session->getUser();
         if (!user || !user->isOnline()) continue;
 
-        int skt = client->getClientSocket();
-        send(skt, response.c_str(), response.size(), MSG_NOSIGNAL);
-        Logger::instance().info("Broadcast lobby list to: " + user->getLogin());
+        if (!client->readClosed) client->queueLobbyList(response);
     }
 }
 
 void ClientManager::sendMessageToUser(const string& login, const string& message) {
-    lock_guard<mutex> lock(client_mutex);
 
     auto it = sessions.find(login);
     if (it == sessions.end()) {
@@ -242,17 +324,14 @@ void ClientManager::sendMessageToUser(const string& login, const string& message
     auto client = session->getClient().lock();
     if (!client) return;
 
-    int skt = client->getClientSocket();
-    if (skt <= 0) return;
-
-    send(skt, message.c_str(), message.size(), MSG_NOSIGNAL);
+    if (client->getClientSocket() < 0) return;
+    client->queueMessage(message);
     Logger::instance().info("Sent message to user: " + login + " | " + message);
 }
 
 
 void ClientManager::broadcastToLobby(const shared_ptr<Lobby>& lobby, const string& message) {
     if (!lobby) return;
-    lock_guard<mutex> lock(client_mutex);
 
     for (auto& weakSession : lobby->getPlayers()) {
         auto session = weakSession.lock();
@@ -264,10 +343,8 @@ void ClientManager::broadcastToLobby(const shared_ptr<Lobby>& lobby, const strin
         auto client = session->getClient().lock();
         if (!client) continue;
 
-        int skt = client->getClientSocket();
-        if (skt <= 0) continue;
-
-        send(skt, message.c_str(), message.size(), MSG_NOSIGNAL);
+        if (client->getClientSocket() < 0) continue;
+        client->queueMessage(message);
         Logger::instance().info("Broadcast to lobby [" + lobby->getName() +
                                 "] -> " + user->getLogin());
     }
@@ -277,11 +354,11 @@ void ClientManager::broadcastToLobby(const shared_ptr<Lobby>& lobby, const strin
 void ClientManager::onClientDisconnect(const shared_ptr<ClientConnection>& client,
                                        LobbyManager& lobbyManager)
 {
+    if (!client) return;
     shared_ptr<UserSession> session;
     string login;
 
     {
-        lock_guard<mutex> lock(client_mutex);
 
         session = client->getSession().lock();
         if (!session)
@@ -320,6 +397,8 @@ void ClientManager::onClientDisconnect(const shared_ptr<ClientConnection>& clien
     }
 
     session->markShortLoss();
+    client->remove = true;
+    client->disconnectNotified = true;
 
     auto lobby = lobbyManager.findLobbyByPlayer(session);
     if (lobby)
@@ -333,7 +412,7 @@ void ClientManager::onClientDisconnect(const shared_ptr<ClientConnection>& clien
             auto oppClient = s->getClient().lock();
             if (!oppClient) continue;
 
-            send(oppClient->getClientSocket(), msg.c_str(), msg.size(), MSG_NOSIGNAL);
+            oppClient->queueMessage(msg);
         }
 
         if (auto game = lobby->getGame()) {
@@ -346,14 +425,59 @@ void ClientManager::onClientDisconnect(const shared_ptr<ClientConnection>& clien
     broadcastLobbyList(lobbyManager);
 }
 
+void ClientManager::checkSessionTimeouts(LobbyManager& lobbyManager) {
+    expireRegistrations();
+    using namespace std::chrono;
+    const auto now = steady_clock::now();
+
+    for (const auto& [login, session] : getSessionsSnapshot()) {
+        if (!session) continue;
+
+        const ConnectionState state = session->getState();
+        if (state == ConnectionState::ONLINE) {
+            if (!session->isInactiveFor(seconds(SHORT_DISCONNECT_LIMIT_SECONDS)))
+                continue;
+
+            if (auto client = session->getClient().lock()) {
+                onClientDisconnect(client, lobbyManager);
+                continue;
+            }
+
+            if (auto user = session->getUser()) user->setOnline(false);
+            session->setClient(nullptr);
+            session->markShortLoss();
+            if (auto lobby = lobbyManager.findLobbyByPlayer(session)) {
+                broadcastToLobby(lobby, generatePositiveResponse(OPCODE_GAME, OPP_SHORT_LOSS));
+                lobby->pauseGameForDisconnectedPlayer(session);
+            }
+            broadcastLobbyList(lobbyManager);
+            continue;
+        }
+
+        if (state != ConnectionState::SHORT_LOSS && state != ConnectionState::LONG_LOSS)
+            continue;
+
+        const auto disconnectedFor = duration_cast<seconds>(
+            now - session->getDisconnectSince()).count();
+        if (disconnectedFor >= LONG_DISCONNECT_LIMIT_SECONDS) {
+            session->markDisconnectedFinal();
+            lobbyManager.handlePlayerDisconnectedFinal(session, *this);
+            removeSession(login);
+        } else if (state == ConnectionState::SHORT_LOSS &&
+                   disconnectedFor >= 2 * SHORT_DISCONNECT_LIMIT_SECONDS) {
+            session->markLongLoss();
+            if (auto lobby = lobbyManager.findLobbyByPlayer(session))
+                broadcastToLobby(lobby, generatePositiveResponse(OPCODE_GAME, OPP_LONG_LOSS));
+        }
+    }
+}
+
 unordered_map<string, shared_ptr<UserSession>> ClientManager::getSessionsSnapshot() {
-    std::lock_guard<std::mutex> lock(client_mutex);
     return sessions;
 }
 
 void ClientManager::removeSession(const std::string& login)
 {
-    std::lock_guard<std::mutex> lock(client_mutex);
 
     auto it = sessions.find(login);
     if (it == sessions.end()) {

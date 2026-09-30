@@ -35,18 +35,20 @@ void TicTacToeGame::reset() {
 
     currentTurn = PLAYER_SYMBOL_X;
     isActive = false;
+    isPaused = false;
 
     Logger::instance().info(prefix() + "Board reset");
 }
 
 void TicTacToeGame::end() {
     isActive = false;
+    isPaused = false;
     Logger::instance().info(prefix() + "Game ended");
 }
 
 bool TicTacToeGame::makeMove(char playerSymbol, int row, int col) {
-    if (!isActive) {
-        Logger::instance().warn(prefix() + "Move rejected: game not active");
+    if (!isActive || isPaused) {
+        Logger::instance().warn(prefix() + "Move rejected: game not active or paused");
         return false;
     }
 
@@ -79,22 +81,34 @@ bool TicTacToeGame::makeMove(char playerSymbol, int row, int col) {
 }
 
 bool TicTacToeGame::checkWinner(char symbol) const {
-    // Check rows
-    for (int i = 0; i < 3; ++i)
-        if (board[i][0] == symbol && board[i][1] == symbol && board[i][2] == symbol)
-            return true;
+    if (symbol != PLAYER_SYMBOL_X && symbol != PLAYER_SYMBOL_O) return false;
 
-    // Check columns
-    for (int j = 0; j < 3; ++j)
-        if (board[0][j] == symbol && board[1][j] == symbol && board[2][j] == symbol)
-            return true;
+    constexpr int directions[4][2] = {
+        {0, 1},  // horizontal
+        {1, 0},  // vertical
+        {1, 1},  // diagonal down-right
+        {1, -1}  // diagonal down-left
+    };
 
-    // Check diagonals
-    if (board[0][0] == symbol && board[1][1] == symbol && board[2][2] == symbol)
-        return true;
+    for (int row = 0; row < BOARD_SIZE; ++row) {
+        for (int col = 0; col < BOARD_SIZE; ++col) {
+            if (board[row][col] != symbol) continue;
 
-    if (board[0][2] == symbol && board[1][1] == symbol && board[2][0] == symbol)
-        return true;
+            for (const auto& direction : directions) {
+                int count = 1;
+                int nextRow = row + direction[0];
+                int nextCol = col + direction[1];
+
+                while (nextRow >= 0 && nextRow < BOARD_SIZE &&
+                       nextCol >= 0 && nextCol < BOARD_SIZE &&
+                       board[nextRow][nextCol] == symbol) {
+                    if (++count >= WIN_LENGTH) return true;
+                    nextRow += direction[0];
+                    nextCol += direction[1];
+                }
+            }
+        }
+    }
 
     return false;
 }
@@ -116,18 +130,7 @@ void TicTacToeGame::switchTurn() {
     Logger::instance().info(prefix() + "Turn switched: now " + std::string(1, currentTurn));
 }
 
-std::string TicTacToeGame::serializeBoard() const {
-    std::ostringstream out;
-    bool first = true;
-    for (const auto& row : board) {
-        for (char cell : row) {
-            if (!first) out << ",";
-            first = false;
-            out << (cell == ' ' ? "_" : std::string(1, cell));
-        }
-    }
-    return out.str();
-}
+
 
 bool TicTacToeGame::getIsActive() const {
     return isActive;
@@ -158,7 +161,7 @@ bool TicTacToeGame::getIsPaused() const {
 }
 
 bool TicTacToeGame::isValidMove(int row, int col) const {
-    return (row >= 0 && row < 3 && col >= 0 && col < 3);
+    return (row >= 0 && row < BOARD_SIZE && col >= 0 && col < BOARD_SIZE);
 }
 
 std::string TicTacToeGame::prefix() const {

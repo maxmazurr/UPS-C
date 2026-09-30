@@ -1,13 +1,8 @@
 #include "Config.hpp"
 #include "Logger.hpp"
-#include "TicTacToeGame.hpp"
 #include "ClientManager.hpp"
-#include "ClientConnection.hpp"
-#include "MessageProcessor.hpp"
 #include "LobbyManager.hpp"
-#include "Constants.hpp"
 #include "Utils.hpp"
-#include "ClientAutoRemove.hpp"
 #include "ServerHandler.hpp"
 
 
@@ -16,12 +11,7 @@
 #include <arpa/inet.h>
 #include <unistd.h>
 #include <cstring>
-#include <stdexcept>
-#include <thread>
-#include <unordered_map>
-#include <vector>
-#include <mutex>
-#include <chrono>
+#include <fcntl.h>
 
 using namespace std;
 
@@ -42,14 +32,14 @@ int main() {
     }
 
     int lobbyCount = config.getInt("lobbies_count", -1);
-    if (lobbyCount <= 0) {
-        Logger::instance().error("Invalid lobbies_count in config.txt");
+    if (lobbyCount <= 0 || lobbyCount > 32) {
+        Logger::instance().error("lobbies_count must be between 1 and 32");
         return 1;
     }
 
     int maxPlayers = config.getInt("max_players", -1);
-    if (maxPlayers <= 0) {
-        Logger::instance().error("Invalid max_players value");
+    if (maxPlayers <= 0 || maxPlayers > 1024) {
+        Logger::instance().error("max_players must be between 1 and 1024");
         return 1;
     }
 
@@ -60,18 +50,6 @@ int main() {
 
     lobbyManager.createLobby(lobbyCount, "Lobby");
     Logger::instance().info("Lobbies initialized successfully.");
-
-    thread tickThread([&]() {
-        while (true) {
-            lobbyManager.tick(*clientManager);
-            std::this_thread::sleep_for(std::chrono::milliseconds(50));
-        }
-    });
-    tickThread.detach();
-
-    thread timeoutThread(checkClientsTimeout, clientManager, std::ref(lobbyManager));
-
-    timeoutThread.detach();
 
     int serverSocket = socket(AF_INET, SOCK_STREAM, 0);
     if (serverSocket < 0) {
@@ -104,29 +82,23 @@ int main() {
         return 1;
     }
 
-    Logger::instance().info("Server started on " + ip + ":" + to_string(port));
-
-    sockaddr_in clientAddr{};
-    socklen_t clientLen = sizeof(clientAddr);
-    unordered_map<int, thread> threads;
-
-    while (true) {
-        int clientSocket = accept(serverSocket, (sockaddr*)&clientAddr, &clientLen);
-        if (clientSocket < 0) continue;
-
-        char clientIP[INET_ADDRSTRLEN];
-        inet_ntop(AF_INET, &clientAddr.sin_addr, clientIP, sizeof(clientIP));
-
-        auto client = clientManager->addClient(clientSocket, clientIP);
-        Logger::instance().info("Accepted client: " + string(clientIP));
-
-        thread t(handle_client, client, clientManager, ref(threads), ref(lobbyManager));
-        {
-            lock_guard<mutex> lock(clientManager->client_mutex);
-            threads.emplace(clientSocket, std::move(t));
-        }
+    int flags = fcntl(serverSocket, F_GETFL, 0);
+    if (flags < 0 || fcntl(serverSocket, F_SETFL, flags | O_NONBLOCK) < 0) {
+        Logger::instance().error("Failed to make listener nonblocking");
+        close(serverSocket);
+        return 1;
     }
 
+    Logger::instance().info("Server started on " + ip + ":" + to_string(port));
+
+    const size_t maxConnections = static_cast<size_t>(maxPlayers) * 2 + 16;
+    try {
+        runServer(serverSocket, maxConnections, clientManager, lobbyManager);
+    } catch (const std::exception& error) {
+        close(serverSocket);
+        Logger::instance().error("Server stopped: " + string(error.what()));
+        return 1;
+    }
     close(serverSocket);
     return 0;
 }

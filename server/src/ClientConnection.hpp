@@ -3,13 +3,14 @@
 
 #include <string>
 #include <memory>
+#include <chrono>
+#include <cstddef>
 
 using std::string;
 using std::weak_ptr;
 using std::shared_ptr;
 
 class UserSession;
-class ClientManager;
 
 /**
  * @brief Represents a single active TCP client connection.
@@ -22,9 +23,25 @@ private:
     int client_socket;                 ///< Client socket descriptor
     string addr;                       ///< Client IP address
     weak_ptr<UserSession> session;     ///< Associated user session (if logged in)
-    weak_ptr<ClientManager> manager;   ///< Parent client manager
+    size_t lobbyListOffset = string::npos;
+    size_t lobbyListLength = 0;
+    double lobbyTokens = 12;
+    std::chrono::steady_clock::time_point lobbyRateUpdated = std::chrono::steady_clock::now();
 
 public:
+    // Transport state is owned by the single runServer poll loop.
+    string input;
+    string output;
+    size_t sent = 0;
+    unsigned invalidMessages = 0;
+    bool registeredAccount = false;
+    bool remove = false;
+    bool readClosed = false;
+    bool disconnectNotified = false;
+    std::chrono::steady_clock::time_point acceptedAt;
+    std::chrono::steady_clock::time_point frameStartedAt;
+    std::chrono::steady_clock::time_point outputProgressAt;
+
     /**
      * @brief Constructs a new client connection.
      * @param socket Client socket descriptor.
@@ -67,17 +84,11 @@ public:
      */
     weak_ptr<UserSession> getSession() const;
 
-    /**
-     * @brief Assigns parent client manager.
-     * @param clientManager Client manager instance.
-     */
-    void setManager(const shared_ptr<ClientManager>& clientManager);
-
-    /**
-     * @brief Returns parent client manager.
-     * @return Weak pointer to the client manager.
-     */
-    weak_ptr<ClientManager> getManager() const;
+    bool queueMessage(const string& message);
+    bool queueLobbyList(const string& message);
+    bool allowLobbyAction();
+    void clearOutput();
+    size_t pendingOutput() const;
 };
 
 #endif // SERVER_CLIENTCONNECTION_HPP

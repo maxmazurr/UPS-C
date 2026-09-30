@@ -5,14 +5,14 @@
 #include "GameManager.hpp"
 #include "Logger.hpp"
 #include "Constants.hpp" 
+#include "ClientConnection.hpp"
+#include "Utils.hpp"
 
 #include <algorithm>
 #include <sstream>
 
 using std::list;
 using std::weak_ptr;
-using std::lock_guard;
-using std::mutex;
 using std::shared_ptr;
 using std::string;
 using std::to_string;
@@ -30,14 +30,12 @@ string Lobby::getName() const { return name; }
 int Lobby::getCapacity() const { return capacity; }
 
 int Lobby::getPlayerCount() const {
-    lock_guard<mutex> lock(lobbyMutex);
     int cnt = 0;
     for (auto& p : players) if (p.lock()) ++cnt;
     return cnt;
 }
 
 bool Lobby::addPlayer(const shared_ptr<UserSession>& session) {
-    lock_guard<mutex> lock(lobbyMutex);
 
     auto login = session && session->getUser()
                  ? session->getUser()->getLogin()
@@ -77,6 +75,7 @@ bool Lobby::addPlayer(const shared_ptr<UserSession>& session) {
     }
 
     players.push_back(session);
+    session->setLobby(shared_from_this());
 
     if (auto u = session->getUser()) {
         readyPlayers.erase(u->getLogin());
@@ -92,14 +91,17 @@ bool Lobby::addPlayer(const shared_ptr<UserSession>& session) {
 
 
 void Lobby::removePlayer(const shared_ptr<UserSession>& session) {
-    lock_guard<mutex> lock(lobbyMutex);
 
     players.remove_if([&](const weak_ptr<UserSession>& wp) {
         return wp.lock() == session;
     });
 
-    if (auto u = session->getUser())
-        readyPlayers.erase(u->getLogin());
+    if (session) {
+        if (session->getLobby().lock().get() == this)
+            session->setLobby(nullptr);
+        if (auto u = session->getUser())
+            readyPlayers.erase(u->getLogin());
+    }
 
     if (game && (int)players.size() < capacity) {
         Logger::instance().info("[Lobby] Player left, resetting game in lobby: " + name);
@@ -110,7 +112,6 @@ void Lobby::removePlayer(const shared_ptr<UserSession>& session) {
 }
 
 bool Lobby::isFull() const {
-    lock_guard<mutex> lock(lobbyMutex);
     int cnt = 0;
     for (auto& wp : players) if (wp.lock()) ++cnt;
     return cnt >= capacity;
@@ -119,18 +120,22 @@ bool Lobby::isFull() const {
 
 
 void Lobby::startGame(ClientManager& clientManager) {
-    shared_ptr<UserSession> firstPlayer;
     {
-        lock_guard<mutex> lock(lobbyMutex);
 
         if (game || (int)players.size() < capacity)
             return;
 
-        firstPlayer = players.front().lock();
-        if (!firstPlayer) {
-            Logger::instance().warn("[Lobby] First player expired in lobby " + name);
-            return;
+        int onlinePlayers = 0;
+        for (const auto& weak : players) {
+            auto session = weak.lock();
+            auto user = session ? session->getUser() : nullptr;
+            if (!session || !user || !user->isOnline() ||
+                session->getState() != ConnectionState::ONLINE ||
+                session->getClient().expired())
+                return;
+            ++onlinePlayers;
         }
+        if (onlinePlayers != capacity) return;
 
         game = std::make_shared<TicTacToeGame>(shared_from_this());
 
@@ -144,7 +149,14 @@ void Lobby::startGame(ClientManager& clientManager) {
 }
 
 void Lobby::resetGame() {
-    lock_guard<mutex> lock(lobbyMutex);
+    for (const auto& weak : players) {
+        if (auto session = weak.lock()) {
+            session->setLobby(nullptr);
+            if (auto client = session->getClient().lock())
+                client->queueMessage(generateGameMessage(OPCODE_GAME, "STATE;-1;GENERAL;0;;0;NONE;WAITING"));
+        }
+    }
+    players.clear();
     game.reset();
     state = LobbyState::WAITING;
     readyPlayers.clear();
@@ -152,7 +164,6 @@ void Lobby::resetGame() {
 
 
 string Lobby::toString() const {
-    lock_guard<mutex> lock(lobbyMutex);
 
     int cnt = 0;
     for (auto& wp : players) if (wp.lock()) ++cnt;
@@ -179,60 +190,54 @@ string Lobby::toString() const {
 
 
 void Lobby::markReady(const string& login) {
-    lock_guard<mutex> lock(lobbyMutex);
     readyPlayers.insert(login);
 }
 
 bool Lobby::isReady(const string& login) const {
-    lock_guard<mutex> lock(lobbyMutex);
     return readyPlayers.count(login) > 0;
 }
 
-bool Lobby::allReady() const {
-    lock_guard<mutex> lock(lobbyMutex);
 
-    int alive = 0;
-    for (auto& wp : players) if (wp.lock()) ++alive;
-
-    return (alive == capacity) && (readyPlayers.size() == capacity);
-}
 
 void Lobby::clearReady() {
-    lock_guard<mutex> lock(lobbyMutex);
     readyPlayers.clear();
 }
 
 
 list<weak_ptr<UserSession>> Lobby::getPlayers() const {
-    lock_guard<mutex> lock(lobbyMutex);
     return players;
 }
 
 shared_ptr<TicTacToeGame> Lobby::getGame() const {
-    lock_guard<mutex> lock(lobbyMutex);
     return game;
 }
 
 LobbyState Lobby::getState() const {
-    lock_guard<mutex> lock(lobbyMutex);
     return state;
 }
 
 void Lobby::setState(LobbyState s) {
-    lock_guard<mutex> lock(lobbyMutex);
     state = s;
 }
 
 bool Lobby::shouldStartGame() const {
-    lock_guard<mutex> lock(lobbyMutex);
-    return (state == LobbyState::WAITING &&
-            players.size() == capacity &&
-            readyPlayers.size() == capacity);
+    if (state != LobbyState::WAITING || players.size() != static_cast<size_t>(capacity) ||
+        readyPlayers.size() != static_cast<size_t>(capacity))
+        return false;
+
+    for (const auto& weak : players) {
+        auto session = weak.lock();
+        auto user = session ? session->getUser() : nullptr;
+        if (!session || !user || !user->isOnline() ||
+            session->getState() != ConnectionState::ONLINE ||
+            session->getClient().expired())
+            return false;
+    }
+    return true;
 }
 
 void Lobby::pauseGameForDisconnectedPlayer(const shared_ptr<UserSession>& disconnected)
 {
-    lock_guard<mutex> lock(lobbyMutex);
 
     if (!game || !game->getIsActive())
         return;
@@ -247,7 +252,6 @@ void Lobby::pauseGameForDisconnectedPlayer(const shared_ptr<UserSession>& discon
 
 void Lobby::resumeGameIfPossible()
 {
-    lock_guard<mutex> lock(lobbyMutex);
 
     if (!game || !game->getIsActive() || !game->getIsPaused())
         return;
@@ -273,7 +277,6 @@ void Lobby::resumeGameIfPossible()
 
 bool Lobby::hasDisconnectedPlayers() const
 {
-    lock_guard<mutex> lock(lobbyMutex);
 
     for (auto& wp : players)
     {
