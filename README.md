@@ -9,7 +9,9 @@ A full board without a winning line is a draw.
 - `client/` — Python 3.10+ desktop client using CustomTkinter; networking is standard-library only.
 - `server/` — C11 server using POSIX sockets, built with CMake.
 
-The tested C++/Python baseline is tagged `cpp-python-baseline-2026-09-30`.
+The C11 migration is complete: this checkout is the C-server/Python-client baseline.
+Java and C++ server sources have been removed; the Python client and wire protocol
+remain compatible. The prior C++/Python baseline is tagged `cpp-python-baseline-2026-09-30`.
 Module responsibilities and validation are in [docs/c-migration.md](docs/c-migration.md).
 The deeper C-server audit and reproducible checks are in [docs/c-server-audit.md](docs/c-server-audit.md).
 The assignment requirements and remaining submission checks are in [docs/server-requirements.md](docs/server-requirements.md).
@@ -148,5 +150,6 @@ a substitute for GUI or physical LAN testing.
    of the board and turn. For prolonged loss use the manual reconnect action.
 6. Finish several games and test leaving/rejoining rooms. The server remains running.
 
-The assignment requires instructor approval for Python as the alternative client language.
+Python was approved by the instructor as the alternative client language
+(confirmed by the user on 2026-09-30).
 The protocol remains plaintext as required; use test-only passwords.
