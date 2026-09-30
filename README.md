@@ -1,4 +1,4 @@
-# UPS
+# UPS-C
 
 Two-player five-in-a-row on a 10×10 board: Python desktop client and a TCP server
 being migrated from C++17 to C11, one module at a time.
@@ -12,6 +12,10 @@ A full board without a winning line is a draw.
 
 The tested C++/Python baseline is tagged `cpp-python-baseline-2026-09-30`.
 Migration progress and module order are in [docs/c-migration.md](docs/c-migration.md).
+The C++/Python backup is kept in [maxmazurr/UPS](https://github.com/maxmazurr/UPS).
+This repository continues the migration as a guided learning project: the learner
+writes small functions and the assistant reviews them. Start with
+[the first exercise](docs/learning.md).
 
 ## Build the server
 
