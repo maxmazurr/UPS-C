@@ -76,7 +76,7 @@ def undrained_console():
             # Fill the helper's stdout pipe, then its bounded input queue.
             peer.login("logger")
             peer.request("03", "Lobby1", "1;JOIN_OK")
-            peer.socket.sendall(frame("05", "READY") * 1000)
+            peer.socket.sendall(frame("05", "READY") * 4000)
             time.sleep(.2)
             available = array.array("i", [0])
             fcntl.ioctl(process.stdout.fileno(), termios.FIONREAD, available, True)
@@ -136,8 +136,46 @@ def dead_writer_does_not_kill_server():
             assert_gone(child)
 
 
+def player_and_game_events():
+    with tempfile.TemporaryDirectory(prefix="ttt-logger-events-") as temp:
+        root = pathlib.Path(temp)
+        with running_server(root, stdout=subprocess.DEVNULL) as (process, player):
+            opponent = Peer(player.socket.getpeername()[1])
+            try:
+                player.login("alpha")
+                opponent.login("beta")
+                for peer in (player, opponent):
+                    peer.request("03", "Lobby1", "1;JOIN_OK")
+                    peer.request("05", "READY", "1;READY_OK")
+                player.expect("START;X")
+                opponent.expect("START;O")
+                opponent.close()
+                player.expect("1;OPP_SHORT_LOSS")
+                opponent = Peer(player.socket.getpeername()[1])
+                opponent.request("01", "beta;test-only", "1;LOGIN_OK")
+                opponent.expect("RESTORE;O")
+                for column in range(4):
+                    player.request("05", f"MOVE;0;{column}", "1;MOVE_OK")
+                    opponent.request("05", f"MOVE;1;{column}", "1;MOVE_OK")
+                player.request("05", "MOVE;0;4", "1;MOVE_OK")
+                opponent.expect("END;WIN;X")
+                player.request("05", "MOVE;-1;0", "0;INVALID_MOVE")
+                process.terminate()
+                process.wait(timeout=3)
+                assert process.returncode == 0, process.returncode
+            finally:
+                opponent.close()
+        log = (root / "server.log").read_text()
+        for event in ("REGISTERED user=alpha", "LOGIN user=alpha", "JOIN user=alpha room=Lobby1",
+                      "READY user=alpha room=Lobby1", "GAME_START user=alpha room=Lobby1",
+                      "SHORT_LOSS user=beta room=Lobby1", "RECONNECTED user=beta room=Lobby1",
+                      "GAME_WIN_X user=alpha room=Lobby1", "INVALID_MOVE"):
+            assert event in log, f"Missing log event: {event}"
+        assert "test-only" not in log, "password was logged"
+
+
 if __name__ == "__main__":
     for check in (undrained_console, blocked_log_file, parent_kill_removes_writer,
-                  dead_writer_does_not_kill_server):
+                  dead_writer_does_not_kill_server, player_and_game_events):
         check()
         print("PASS", check.__name__, flush=True)

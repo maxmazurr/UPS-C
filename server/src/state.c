@@ -47,9 +47,18 @@ bool session_online(const Session *session) {
         session->connection->fd >= 0 && session->connection->session == session;
 }
 
+static void queue_payload(Server *server, Connection *client, int opcode,
+                          const char *payload, size_t length, bool replace_menu) {
+    if (!client || client->remove || client->fd < 0) return;
+    char frame[PROTOCOL_MAX_FRAME];
+    size_t size = protocol_encode(frame, sizeof(frame), opcode, payload, length);
+    if (size == 0) { client->remove = true; return; }
+    connection_queue(client, frame, size, replace_menu, server->now);
+}
+
 void server_send(Server *server, Connection *client, int opcode, const char *format, ...) {
     if (!client || client->remove || client->fd < 0) return;
-    char payload[PROTOCOL_MAX_PAYLOAD + 1], frame[PROTOCOL_MAX_FRAME];
+    char payload[PROTOCOL_MAX_PAYLOAD + 1];
     va_list args;
     va_start(args, format);
     int length = vsnprintf(payload, sizeof(payload), format, args);
@@ -58,10 +67,7 @@ void server_send(Server *server, Connection *client, int opcode, const char *for
         client->remove = true;
         return;
     }
-    size_t size = protocol_encode(frame, sizeof(frame), opcode, payload, (size_t)length);
-    if (size == 0) { client->remove = true; return; }
-    bool menu = opcode == 2 && strncmp(payload, "1;MENU[", 7) == 0;
-    connection_queue(client, frame, size, menu, server->now);
+    queue_payload(server, client, opcode, payload, (size_t)length, false);
 }
 
 void server_reply(Server *server, Connection *client, int opcode, bool ok, const char *message) {
@@ -123,6 +129,7 @@ void room_reset(Server *server, Room *room) {
 void room_depart(Server *server, Session *session, bool final_disconnect) {
     Room *room = session->room;
     if (!room) return;
+    if (room->game.active) logger_event("GAME_ABANDONED", session->user->login, room->name);
     for (int i = 0; i < 2; ++i) {
         Session *opponent = room->players[i];
         if (opponent == session || !session_online(opponent)) continue;
@@ -144,6 +151,7 @@ void server_disconnect(Server *server, Connection *client) {
     if (session->state != SESSION_ONLINE) return;
     session->state = SESSION_SHORT_LOSS;
     session->disconnected_at = server->now;
+    logger_event("SHORT_LOSS", session->user->login, session->room ? session->room->name : NULL);
     if (session->room) {
         room_broadcast(server, session->room, "1;OPP_SHORT_LOSS");
         game_pause(&session->room->game);
@@ -154,8 +162,10 @@ void server_disconnect(Server *server, Connection *client) {
 void server_timeouts(Server *server) {
     for (size_t i = 0; i < server->user_capacity; ++i) {
         User *user = &server->users[i];
-        if (user->used && user->registration_expires > 0 && server->now >= user->registration_expires)
+        if (user->used && user->registration_expires > 0 && server->now >= user->registration_expires) {
+            logger_event("REGISTRATION_EXPIRED", user->login, NULL);
             *user = (User){0};
+        }
     }
     for (int i = 0; i < server->config.max_players; ++i) {
         Session *session = &server->sessions[i];
@@ -164,18 +174,20 @@ void server_timeouts(Server *server) {
             if (server->now - session->last_seen >= 30)
                 server_disconnect(server, session->connection);
         } else if (server->now - session->disconnected_at >= 120) {
+            logger_event("SESSION_EXPIRED", session->user->login, session->room ? session->room->name : NULL);
             room_depart(server, session, true);
             *session = (Session){0};
         } else if (session->state == SESSION_SHORT_LOSS && server->now - session->disconnected_at >= 60) {
             session->state = SESSION_LONG_LOSS;
+            logger_event("LONG_LOSS", session->user->login, session->room ? session->room->name : NULL);
             if (session->room) room_broadcast(server, session->room, "1;OPP_LONG_LOSS");
         }
     }
 }
 
-void server_send_menu(Server *server, Connection *client) {
-    char menu[PROTOCOL_MAX_PAYLOAD - 1] = "MENU[";
-    size_t used = 5;
+void server_send_menu(Server *server, Connection *client, bool replace_snapshot) {
+    char menu[PROTOCOL_MAX_PAYLOAD + 1] = "1;MENU[";
+    size_t used = 7;
     for (int i = 0; i < server->config.lobby_count; ++i) {
         Room *room = &server->rooms[i];
         int count = (room->players[0] != NULL) + (room->players[1] != NULL);
@@ -189,7 +201,7 @@ void server_send_menu(Server *server, Connection *client) {
     if (used + 1 >= sizeof(menu)) { client->remove = true; return; }
     menu[used++] = ']';
     menu[used] = '\0';
-    server_reply(server, client, 2, true, menu);
+    queue_payload(server, client, 2, menu, used, replace_snapshot);
 }
 
 void server_tick(Server *server) {
@@ -198,6 +210,7 @@ void server_tick(Server *server) {
         if (room->game.active || !room->ready[0] || !room->ready[1] ||
             !session_online(room->players[0]) || !session_online(room->players[1])) continue;
         game_start(&room->game);
+        logger_event("GAME_START", room->players[0]->user->login, room->name);
         room->ready[0] = room->ready[1] = false;
         for (int j = 0; j < 2; ++j)
             server_send(server, room->players[j]->connection, 5, "START;%c", j == 0 ? 'X' : 'O');
@@ -210,6 +223,6 @@ void server_tick(Server *server) {
     for (size_t i = 0; i < server->connection_capacity; ++i) {
         Connection *client = server->connections[i];
         if (client && !client->read_closed && session_online(client->session))
-            server_send_menu(server, client);
+            server_send_menu(server, client, true);
     }
 }

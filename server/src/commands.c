@@ -24,7 +24,7 @@ static const char *register_user(Server *server, Connection *client, Field *fiel
     available->used = true;
     available->registration_expires = server->now + 30;
     client->registered_account = true;
-    logger_info("User registered");
+    logger_event("REGISTERED", available->login, NULL);
     server_reply(server, client, 0, true, "REGISTER_OK");
     return NULL;
 }
@@ -81,7 +81,7 @@ static const char *login_user(Server *server, Connection *client, Field *fields,
         }
         server->menu_dirty = true;
     }
-    logger_info("User logged in");
+    logger_event(reconnect ? "RECONNECTED" : "LOGIN", user->login, room ? room->name : NULL);
     return NULL;
 }
 
@@ -108,7 +108,7 @@ static const char *change_room(Server *server, Connection *client, int opcode, F
         server_reply(server, client, 4, true, "LEAVE_OK");
     }
     server->menu_dirty = true;
-    logger_info("Room membership changed");
+    logger_event(opcode == 3 ? "JOIN" : "LEAVE", session->user->login, room->name);
     return NULL;
 }
 
@@ -123,7 +123,7 @@ static const char *ready(Server *server, Connection *client, size_t count) {
     room->ready[self] = true;
     if (changed) room_send_state(server, room->players[1 - self]);
     /* Keep diagnostic traffic on the isolated writer, including repeated READY. */
-    logger_info("Player marked READY in lobby; waiting for both players to be ready and online");
+    logger_event("READY", session->user->login, room->name);
     server_reply(server, client, 5, true, "READY_OK");
     return NULL;
 }
@@ -148,10 +148,12 @@ static const char *move(Server *server, Connection *client, Field *fields, size_
     snprintf(payload, sizeof(payload), "UPDATE;%d;%d;%c", row, column, symbol);
     room_broadcast(server, room, payload);
     if (game_has_won(&room->game, symbol)) {
+        logger_event(symbol == 'X' ? "GAME_WIN_X" : "GAME_WIN_O", client->session->user->login, room->name);
         snprintf(payload, sizeof(payload), "END;WIN;%c", symbol);
         room_broadcast(server, room, payload);
         room_reset(server, room);
     } else if (game_is_full(&room->game)) {
+        logger_event("GAME_DRAW", client->session->user->login, room->name);
         room_broadcast(server, room, "END;DRAW");
         room_reset(server, room);
     } else {
@@ -185,7 +187,7 @@ const char *command_process(Server *server, Connection *client, int opcode,
     case 2:
         if (length != 0) return "INVALID_MESSAGE_FORMAT";
         if (!session_online(client->session)) return "UNAUTHORIZED";
-        server_send_menu(server, client);
+        server_send_menu(server, client, false);
         return NULL;
     case 3: case 4: return change_room(server, client, opcode, fields, count);
     case 5:

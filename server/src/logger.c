@@ -232,3 +232,12 @@ void logger_error(const char *message)
 {
     log_line("ERROR", message, true);
 }
+
+void logger_event(const char *event, const char *login, const char *room)
+{
+    if (channel < 0) return;
+    char message[MESSAGE_BYTES + 1];
+    int length = snprintf(message, sizeof(message), "%s user=%s room=%s", event,
+                          login ? login : "-", room ? room : "GENERAL");
+    if (length >= 0) logger_info(message);
+}

@@ -6,6 +6,32 @@ import time
 from network_smoke import Peer, frame, server
 
 
+def each_list_has_a_reply():
+    with server() as (port, _):
+        peer = Peer(port)
+        try:
+            peer.login("list_requests")
+            peer.request("06", "PING", "1;PONG")
+            peer.socket.sendall(frame("02") * 12 + frame("06", "PING"))
+            replies = []
+            while True:
+                message = peer.receive()
+                if message == "1;PONG":
+                    break
+                replies.append(message)
+            assert len(replies) == 12 and all(message.startswith("1;MENU[") for message in replies), replies
+            assert not peer.buffer
+            peer.socket.settimeout(1)
+            try:
+                unexpected = peer.socket.recv(1)
+            except socket.timeout:
+                pass
+            else:
+                raise AssertionError(f"Idle server sent data or closed: {unexpected!r}")
+        finally:
+            peer.close()
+
+
 def room_events():
     with server() as (port, _):
         a, b, observer = Peer(port), Peer(port), Peer(port)
@@ -119,6 +145,6 @@ def thirty_games_survive_room_churn():
 
 
 if __name__ == "__main__":
-    for test in (room_events, lobby_rate_limit, thirty_games_survive_room_churn):
+    for test in (each_list_has_a_reply, room_events, lobby_rate_limit, thirty_games_survive_room_churn):
         test()
         print("PASS", test.__name__, flush=True)

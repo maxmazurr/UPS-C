@@ -15,5 +15,7 @@ void logger_shutdown(void);
 void logger_info(const char *message);
 void logger_warn(const char *message);
 void logger_error(const char *message);
+/* State transitions include player/room identity, never credentials or payloads. */
+void logger_event(const char *event, const char *login, const char *room);
 
 #endif

@@ -57,7 +57,8 @@ void room_depart(Server *server, Session *session, bool final_disconnect);
 void server_disconnect(Server *server, Connection *client);
 void server_timeouts(Server *server);
 void server_tick(Server *server);
-void server_send_menu(Server *server, Connection *client);
+/* Only unsolicited snapshots are replaceable; every LIST gets its own reply. */
+void server_send_menu(Server *server, Connection *client, bool replace_snapshot);
 /* NULL means success (responses already queued); otherwise the rejection code. */
 const char *command_process(Server *server, Connection *client, int opcode,
                             const char *payload, size_t length);

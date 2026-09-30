@@ -12,6 +12,7 @@ A full board without a winning line is a draw.
 The tested C++/Python baseline is tagged `cpp-python-baseline-2026-09-30`.
 Module responsibilities and validation are in [docs/c-migration.md](docs/c-migration.md).
 The deeper C-server audit and reproducible checks are in [docs/c-server-audit.md](docs/c-server-audit.md).
+The assignment requirements and remaining submission checks are in [docs/server-requirements.md](docs/server-requirements.md).
 The C++/Python backup is kept in [maxmazurr/UPS](https://github.com/maxmazurr/UPS).
 The user requested completing the migration before guided learning. The optional
 [first exercise](docs/learning.md) is retained for later study.

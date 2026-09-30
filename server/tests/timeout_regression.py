@@ -1,5 +1,6 @@
 """Real-clock (about 125 s) session expiry, paused reconnect and stale-socket checks."""
 import socket
+import pathlib
 import struct
 import time
 from network_smoke import Peer, frame, server
@@ -123,6 +124,17 @@ with server() as (port, process):
         d.request("03", "Lobby2", "1;JOIN_OK")  # no retained old membership
         c = connect("expired")  # expired account starts a fresh session
         c.request("03", "Lobby2", "1;JOIN_OK")
+        log_path = pathlib.Path(f"/proc/{process.pid}/cwd/server.log")
+        expected_logs = ("LONG_LOSS user=expired room=Lobby2",
+                         "SESSION_EXPIRED user=expired room=Lobby2",
+                         "REGISTRATION_EXPIRED user=unused")
+        deadline = time.monotonic() + 2
+        while True:
+            log = log_path.read_text()
+            if all(event in log for event in expected_logs):
+                break
+            assert time.monotonic() < deadline, "timeout transitions missing from log"
+            time.sleep(.02)
         assert process.poll() is None
         print("PASS final expiry at 120 s, room cleanup, fresh login", flush=True)
     finally:

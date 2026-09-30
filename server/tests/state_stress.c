@@ -353,6 +353,36 @@ static void start_pair(void) {
     CHECK(event(0, 5, "START;X") && event(1, 5, "START;O"));
 }
 
+static void queued_list_replies(void) {
+    begin("list-replies-survive-snapshot-replacement", 2, 1);
+    signup(0, "alpha");
+    signup(1, "beta");
+    clear_wire();
+    server_send_menu(&h.s, client(0), true);
+    for (int i = 0; i < 3; ++i) {
+        CHECK(command_process(&h.s, client(0), 2, "", 0) == NULL);
+        ++totals.commands;
+    }
+    CHECK(command_process(&h.s, client(1), 3, "Lobby1", 6) == NULL);
+    ++totals.commands;
+    h.s.now += 1;
+    server_tick(&h.s); /* Replace the old broadcast, retaining every LIST reply. */
+    settle();
+    const char *old_menu = "1;MENU[LOBBY[0;Lobby1;0/2;0;]]";
+    const char *new_menu = "1;MENU[LOBBY[0;Lobby1;1/2;0;beta]]";
+    size_t offset = 0;
+    for (int i = 0; i < 4; ++i) {
+        const char *expected = i < 3 ? old_menu : new_menu;
+        size_t length = strlen(expected);
+        CHECK(h.peers[0].size - offset >= length + 12);
+        CHECK(memcmp(h.peers[0].wire + offset, "HHTTT02", 7) == 0);
+        CHECK(memcmp(h.peers[0].wire + offset + 11, expected, length) == 0);
+        offset += length + 12;
+    }
+    CHECK(offset == h.peers[0].size);
+    finish();
+}
+
 static void pending_disconnect(void) {
     begin("pending-disconnect-contract", 2, 1);
     start_pair();
@@ -1156,6 +1186,7 @@ int main(int argc, char **argv) {
 #endif
     credentials();
     bad_commands();
+    queued_list_replies();
     recovery_and_capacity();
     lifetime_edges();
     registry(2);

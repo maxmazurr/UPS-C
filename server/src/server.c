@@ -34,13 +34,18 @@ static void process_frames(Server *server, Connection *client, size_t *frames) {
         int opcode;
         size_t length;
         int result = protocol_header(client->input, client->input_size, &opcode, &length);
-        if (result < 0) { client->remove = true; return; }
+        if (result < 0) {
+            logger_warn("Invalid frame header; connection removed");
+            client->remove = true;
+            return;
+        }
         if (result == 0 || client->input_size < PROTOCOL_HEADER_SIZE + length) break;
         const char *error = command_process(server, client, opcode,
                                             client->input + PROTOCOL_HEADER_SIZE, length);
         connection_consume_input(client, PROTOCOL_HEADER_SIZE + length, server->now);
         ++*frames;
         if (error) {
+            logger_warn(error);
             server_reply(server, client, opcode, false, error);
             if (++client->invalid_messages >= 3) {
                 client->read_closed = true;

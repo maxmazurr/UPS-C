@@ -47,12 +47,43 @@ Malformed magic/opcode/length framing closes immediately.
 Room lists use opcode `02` and `1;MENU[LOBBY[id;name;count/2;hasGame;names];...]`.
 Room lists and game events may arrive unsolicited; do not assume the next received
 frame is the reply to the last request.
-Unsent room lists are replaced by newer snapshots (including responses to repeated
-LIST requests); frames already partly sent are completed intact. State-change
+Every accepted LIST gets one separate MENU response, including pipelined requests.
+Only unsolicited room-list snapshots are replaced by newer snapshots; explicit
+LIST responses and frames already partly sent are preserved intact. State-change
 broadcasts are combined and sent at most four times per second. LIST/JOIN/LEAVE
 share a per-connection limit of 12 requests per second, allowing a burst of 12.
 Excess requests return `RATE_LIMITED`, subject to the same three-error close rule.
 PING and game moves do not consume this limit.
+
+## Rejection codes
+
+Every rejection uses the request opcode and `0;CODE`, and counts toward the
+three-error limit. Checks are ordered; the first failed check determines the code.
+
+| Code | Meaning |
+| --- | --- |
+| `INVALID_MESSAGE_FORMAT` | Wrong field count, invalid text/length, nonempty LIST payload, or invalid/overflowing integer |
+| `INVALID_PING_FORMAT` | PING payload is not exactly `PING` |
+| `UNKNOWN_OPCODE` | Numeric opcode is outside the implemented commands 00–06 |
+| `UNKNOWN_GAME_SUBTYPE` | Opcode 05 subtype is neither READY nor MOVE |
+| `UNAUTHORIZED` | LIST/JOIN/LEAVE/game command requires an online authenticated session |
+| `USER_ALREADY_LOGGED_IN` | REGISTER was sent on an authenticated connection |
+| `USER_ALREADY_EXISTS` | REGISTER login is already registered |
+| `REGISTRATION_LIMIT_REACHED` | This connection has already registered an account |
+| `REGISTRATION_FULL` | All account slots are occupied |
+| `USER_NOT_FOUND` | LOGIN account is absent or its unclaimed registration expired |
+| `INVALID_CREDENTIALS` | LOGIN password does not match |
+| `USER_HAS_ALREADY_LOGGED_IN_VIA_ANOTHER_CLIENT` | Target account is already online, or the connection tries to switch identity |
+| `SERVER_FULL` | No session slot is free; reconnecting to a retained offline session is still allowed |
+| `LOBBY_NOT_FOUND` | Named room does not exist, or READY/MOVE has no current room |
+| `YOU_ARE_ALREADY_IN_ANOTHER_LOBBY` | JOIN was sent while already in any room, including the same room |
+| `LOBBY_IS_FULL` | Both player slots are occupied, including retained offline players |
+| `USER_NOT_IN_LOBBY` | LEAVE room is not the player's current room |
+| `GAME_ALREADY_STARTED` | READY was sent during an active game |
+| `GAME_NOT_STARTED` | MOVE was sent before start, during pause, or after an opponent's detected disconnection |
+| `NOT_YOUR_TURN` | MOVE belongs to the other player's turn |
+| `INVALID_MOVE` | Coordinates are outside 0–9 or the cell is occupied |
+| `RATE_LIMITED` | LIST/JOIN/LEAVE token budget is exhausted |
 
 ## Game and reconnect events (opcode `05`)
 
@@ -81,6 +112,34 @@ A physical FIN/RST starts short loss immediately after detection. At 60 seconds
 expires. The same credentials restore it throughout the retention interval,
 even when the session capacity is full. After expiry, login creates a fresh session.
 The opponent wins an abandoned active game; both room memberships are cleared.
+
+The game and retained-session lifetimes are separate:
+
+```mermaid
+stateDiagram-v2
+    [*] --> GENERAL: LOGIN
+    GENERAL --> WAITING: JOIN
+    WAITING --> ACTIVE: both READY and online
+    ACTIVE --> PAUSED: player connection lost
+    PAUSED --> ACTIVE: both players online again
+    ACTIVE --> GENERAL: win, draw or LEAVE
+    PAUSED --> GENERAL: LEAVE or final session expiry
+    WAITING --> GENERAL: LEAVE or final session expiry
+```
+
+```mermaid
+stateDiagram-v2
+    [*] --> ONLINE: LOGIN
+    ONLINE --> SHORT_LOSS: detected FIN/RST or 30s inactivity
+    SHORT_LOSS --> LONG_LOSS: 60s since loss
+    SHORT_LOSS --> ONLINE: LOGIN before expiry
+    LONG_LOSS --> ONLINE: LOGIN before expiry
+    LONG_LOSS --> EXPIRED: 120s since loss
+    EXPIRED --> ONLINE: fresh LOGIN
+```
+
+When time jumps across both thresholds, expiry may occur directly from SHORT_LOSS.
+The client's retry/manual-reconnect policy is separate from server retention.
 
 ## Limits and lifetime
 
@@ -114,6 +173,9 @@ therefore cannot stall clients or cause unbounded memory growth, but logs are
 best effort during overload or output failures. Shutdown gives the writer a
 short drain interval, then terminates it if necessary. Logger setup failure
 disables logging rather than falling back to blocking output.
+Normal logs identify the player login and room for registration/login, readiness,
+joining/leaving, game start/result, short/long loss, reconnect and expiry.
+Rejected commands and invalid headers are recorded without raw payloads or passwords.
 
 ## Validation
 
