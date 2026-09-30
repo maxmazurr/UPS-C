@@ -136,7 +136,11 @@ static const char *move(Server *server, Connection *client, Field *fields, size_
         return "INVALID_MOVE";
     Room *room = client->session->room;
     if (!room) return "LOBBY_NOT_FOUND";
-    if (!room->game.active || room->game.paused) return "GAME_NOT_STARTED";
+    /* A failed peer may be marked for removal earlier in this poll batch,
+     * before cleanup has paused the game. Do not accept a move in that gap. */
+    if (!room->game.active || room->game.paused ||
+        !session_online(room->players[0]) || !session_online(room->players[1]))
+        return "GAME_NOT_STARTED";
     char symbol = room->players[0] == client->session ? 'X' : 'O';
     if (room->game.turn != symbol) return "NOT_YOUR_TURN";
     if (!game_make_move(&room->game, symbol, row, column)) return "INVALID_MOVE";

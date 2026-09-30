@@ -1,4 +1,4 @@
-"""Exercise the real client against a C++ server (Linux, or Windows with WSL)."""
+"""Exercise the real client against the server (Linux, or Windows with WSL)."""
 import contextlib
 import pathlib
 import socket
@@ -223,7 +223,18 @@ def test_server(binary):
         line = process.stdout.readline()
         if not line:
             raise RuntimeError(process.stderr.read())
-        yield int(line)
+        port = int(line)
+        # Listening inside WSL does not mean Windows localhost forwarding is ready.
+        deadline = time.monotonic() + 5
+        while True:
+            try:
+                with socket.create_connection(("127.0.0.1", port), .2):
+                    break
+            except (ConnectionRefusedError, TimeoutError) as error:
+                if time.monotonic() >= deadline:
+                    raise RuntimeError("WSL server did not become reachable from Windows") from error
+                time.sleep(.05)
+        yield port
     finally:
         process.stdin.close()
         try:
