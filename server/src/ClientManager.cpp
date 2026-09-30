@@ -6,7 +6,7 @@
 #include "Constants.hpp"
 #include "Logger.hpp"
 #include "Utils.hpp"
-#include "TicTacToeGame.hpp"
+#include "game.h"
 
 
 #include <list>
@@ -276,8 +276,8 @@ void ClientManager::sendRoomState(const shared_ptr<UserSession>& session,
 
     auto game = lobby->getGame();
     string gameStatus = "WAITING";
-    if (game && game->getIsActive())
-        gameStatus = game->getIsPaused() ? "PAUSED" : "ACTIVE";
+    if (game && game->active)
+        gameStatus = game->paused ? "PAUSED" : "ACTIVE";
     const string statePayload = string("STATE") + MESSAGE_DELIMITER +
         to_string(lobby->getIndex()) + MESSAGE_DELIMITER + lobby->getName() + MESSAGE_DELIMITER +
         (lobby->isReady(selfUser->getLogin()) ? "1" : "0") + MESSAGE_DELIMITER +
@@ -416,7 +416,7 @@ void ClientManager::onClientDisconnect(const shared_ptr<ClientConnection>& clien
         }
 
         if (auto game = lobby->getGame()) {
-            if (game->getIsActive() && !game->getIsPaused()) {
+            if (game->active && !game->paused) {
                 lobby->pauseGameForDisconnectedPlayer(session);
             }
         }

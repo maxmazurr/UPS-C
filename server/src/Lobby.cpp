@@ -1,5 +1,5 @@
 #include "Lobby.hpp"
-#include "TicTacToeGame.hpp"
+#include "game.h"
 #include "ClientManager.hpp"
 #include "LobbyManager.hpp"
 #include "GameManager.hpp"
@@ -137,7 +137,7 @@ void Lobby::startGame(ClientManager& clientManager) {
         }
         if (onlinePlayers != capacity) return;
 
-        game = std::make_shared<TicTacToeGame>(shared_from_this());
+        game = std::make_shared<Game>();
 
         Logger::instance().info("Starting TicTacToe game in lobby: " + name);
 
@@ -208,7 +208,7 @@ list<weak_ptr<UserSession>> Lobby::getPlayers() const {
     return players;
 }
 
-shared_ptr<TicTacToeGame> Lobby::getGame() const {
+shared_ptr<Game> Lobby::getGame() const {
     return game;
 }
 
@@ -239,10 +239,10 @@ bool Lobby::shouldStartGame() const {
 void Lobby::pauseGameForDisconnectedPlayer(const shared_ptr<UserSession>& disconnected)
 {
 
-    if (!game || !game->getIsActive())
+    if (!game || !game->active)
         return;
 
-    game->pauseGame("player disconnected");
+    game_pause(game.get());
 
     auto u = disconnected->getUser();
     string login = u ? u->getLogin() : "<unknown>";
@@ -253,7 +253,7 @@ void Lobby::pauseGameForDisconnectedPlayer(const shared_ptr<UserSession>& discon
 void Lobby::resumeGameIfPossible()
 {
 
-    if (!game || !game->getIsActive() || !game->getIsPaused())
+    if (!game || !game->active || !game->paused)
         return;
 
     bool allOnline = true;
@@ -270,7 +270,7 @@ void Lobby::resumeGameIfPossible()
     if (!allOnline)
         return;
 
-    game->resumeGame();
+    game_resume(game.get());
 
     Logger::instance().info("[Lobby] Game resumed in lobby " + name);
 }

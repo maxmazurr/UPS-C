@@ -1,13 +1,17 @@
 # UPS
 
-Two-player five-in-a-row on a 10×10 board: Python desktop client and C++17 TCP server.
+Two-player five-in-a-row on a 10×10 board: Python desktop client and a TCP server
+being migrated from C++17 to C11, one module at a time.
 X starts. Five or more consecutive pieces wins horizontally, vertically or diagonally.
 A full board without a winning line is a draw.
 
 ## Layout
 
 - `client/` — Python 3.10+ desktop client using CustomTkinter; networking is standard-library only.
-- `server/` — C++17 server built with CMake.
+- `server/` — C++17 server with a C11 game module, built with CMake.
+
+The tested C++/Python baseline is tagged `cpp-python-baseline-2026-09-30`.
+Migration progress and module order are in [docs/c-migration.md](docs/c-migration.md).
 
 ## Build the server
 
@@ -17,7 +21,7 @@ cmake --build server/build
 ctest --test-dir server/build --output-on-failure
 ```
 
-The server runs on Linux (or WSL), using C++17 and BSD sockets without network
+The server runs on Linux (or WSL), using C11/C++17 and BSD sockets without network
 or serialization dependencies. Python 3 is optional for the TCP regression test;
 no Python packages are needed. Run from `server/` so `config.txt` is found:
 

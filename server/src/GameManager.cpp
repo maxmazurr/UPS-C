@@ -3,7 +3,7 @@
 #include "Constants.hpp"
 #include "ClientManager.hpp"
 #include "Lobby.hpp"
-#include "TicTacToeGame.hpp"
+#include "game.h"
 #include "UserSession.hpp"
 #include "Utils.hpp"
 #include "ClientConnection.hpp"
@@ -83,7 +83,7 @@ void GameManager::startGameForLobby(const string& opcode,
         return;
     }
 
-    game->start();
+    game_start(game.get());
 
     int index = 0;
     for (auto& weak : lobby->getPlayers()) {
@@ -146,8 +146,8 @@ string GameManager::handleGameMove(const string& opcode,
         return generateNegativeResponse(opcode, INVALID_MESSAGE_FORMAT);
     }
 
-    if (row < 0 || row >= TicTacToeGame::BOARD_SIZE ||
-        col < 0 || col >= TicTacToeGame::BOARD_SIZE) {
+    if (row < 0 || row >= GAME_BOARD_SIZE ||
+        col < 0 || col >= GAME_BOARD_SIZE) {
         return generateNegativeResponse(opcode, INVALID_MOVE);
     }
 
@@ -161,10 +161,10 @@ string GameManager::handleGameMove(const string& opcode,
         return generateNegativeResponse(opcode, GAME_NOT_STARTED);
     }
 
-    if (!game->getIsActive()) {
+    if (!game->active) {
         return generateNegativeResponse(opcode, GAME_NOT_STARTED);
     }
-    if (game->getIsPaused()) {
+    if (game->paused) {
         return generateNegativeResponse(opcode, GAME_NOT_STARTED);
     }
 
@@ -202,11 +202,11 @@ string GameManager::handleGameMove(const string& opcode,
         return generateNegativeResponse(opcode, INTERNAL_ERROR);
     }
 
-    if (game->getCurrentTurn() != playerSymbol) {
+    if (game->turn != playerSymbol) {
         return generateNegativeResponse(opcode, NOT_YOUR_TURN);
     }
 
-    if (!game->makeMove(playerSymbol, row, col)) {
+    if (!game_make_move(game.get(), playerSymbol, row, col)) {
         return generateNegativeResponse(opcode, INVALID_MOVE);
     }
 
@@ -229,8 +229,8 @@ string GameManager::handleGameMove(const string& opcode,
         clientManager.broadcastToLobby(lobby, msg);
     }
 
-    if (game->checkWinner(playerSymbol)) {
-        game->end();
+    if (game_has_won(game.get(), playerSymbol)) {
+        game_end(game.get());
 
         string payload = string(GAME_ACTION_END)
                        + MESSAGE_DELIMITER + GAME_RESULT_WIN
@@ -244,8 +244,8 @@ string GameManager::handleGameMove(const string& opcode,
         return ack;
     }
 
-    if (game->isBoardFull()) {
-        game->end();
+    if (game_is_full(game.get())) {
+        game_end(game.get());
 
         string payload = string(GAME_ACTION_END) + MESSAGE_DELIMITER + GAME_RESULT_DRAW;
 
@@ -257,8 +257,8 @@ string GameManager::handleGameMove(const string& opcode,
         return ack;
     }
 
-    game->switchTurn();
-    char nextTurn = game->getCurrentTurn();
+    game_switch_turn(game.get());
+    char nextTurn = game->turn;
 
     {
         string payload = string(GAME_ACTION_TURN) + MESSAGE_DELIMITER + string(1, nextTurn);
@@ -279,7 +279,7 @@ void GameManager::restoreGameStateForPlayer(
         return;
 
     auto game = lobby->getGame();
-    if (!game || !game->getIsActive())
+    if (!game || !game->active)
         return;
 
     auto user = targetSession->getUser();
@@ -326,9 +326,9 @@ void GameManager::restoreGameStateForPlayer(
         );
     }
 
-    const auto& board = game->getBoard();
-    for (int row = 0; row < TicTacToeGame::BOARD_SIZE; ++row) {
-        for (int col = 0; col < TicTacToeGame::BOARD_SIZE; ++col) {
+    const auto& board = game->board;
+    for (int row = 0; row < GAME_BOARD_SIZE; ++row) {
+        for (int col = 0; col < GAME_BOARD_SIZE; ++col) {
             if (board[row][col] == ' ') continue;
             const string payload = string(GAME_ACTION_UPDATE) + MESSAGE_DELIMITER +
                 to_string(row) + MESSAGE_DELIMITER + to_string(col) +
@@ -337,7 +337,7 @@ void GameManager::restoreGameStateForPlayer(
         }
     }
 
-    char turn = game->getCurrentTurn();
+    char turn = game->turn;
 
     {
         string payload = string(GAME_ACTION_TURN)

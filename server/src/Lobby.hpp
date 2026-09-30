@@ -7,13 +7,13 @@
 #include <unordered_set>
 
 #include "UserSession.hpp"
+#include "game.h"
 
 using std::string;
 using std::list;
 using std::shared_ptr;
 using std::weak_ptr;
 
-class TicTacToeGame;
 class ClientManager;
 class LobbyManager;
 
@@ -39,7 +39,7 @@ private:
     const int capacity = 2;             ///< Maximum number of players
 
     list<weak_ptr<UserSession>> players; ///< Players currently in the lobby
-    shared_ptr<TicTacToeGame> game;      ///< Active game instance (if any)
+    shared_ptr<Game> game;              ///< Active game instance (if any)
 
     LobbyState state = LobbyState::WAITING; ///< Current lobby state
     std::unordered_set<string> readyPlayers; ///< Set of ready player logins
@@ -126,7 +126,7 @@ public:
      * @brief Returns active game instance.
      * @return Shared pointer to the game or nullptr.
      */
-    shared_ptr<TicTacToeGame> getGame() const;
+    shared_ptr<Game> getGame() const;
 
     /**
      * @brief Marks a player as ready.

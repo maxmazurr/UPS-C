@@ -1,15 +1,18 @@
 cmake_minimum_required(VERSION 3.22)
-project(TicTacToeServer)
+project(TicTacToeServer LANGUAGES C CXX)
 
 include(CTest)
 find_package(Python3 COMPONENTS Interpreter QUIET)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED True)
+set(CMAKE_C_STANDARD 11)
+set(CMAKE_C_STANDARD_REQUIRED True)
+set(CMAKE_C_EXTENSIONS OFF)
 
 add_executable(TicTacToeServer
         src/Main.cpp
-        src/TicTacToeGame.cpp
+        src/game.c
         src/Config.cpp
         src/Logger.cpp
         src/ClientConnection.cpp
@@ -28,9 +31,7 @@ add_executable(TicTacToeServer
 target_include_directories(TicTacToeServer PRIVATE src)
 
 if(BUILD_TESTING)
-    get_target_property(SERVER_SOURCES TicTacToeServer SOURCES)
-    list(REMOVE_ITEM SERVER_SOURCES src/Main.cpp)
-    add_executable(game_rules tests/game_rules.cpp ${SERVER_SOURCES})
+    add_executable(game_rules tests/game_rules.c src/game.c)
     target_include_directories(game_rules PRIVATE src)
     target_compile_options(game_rules PRIVATE -UNDEBUG)
     add_test(NAME game_rules COMMAND game_rules)

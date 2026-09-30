@@ -4,7 +4,7 @@
 #include "ClientConnection.hpp"
 #include "Utils.hpp"
 #include "Logger.hpp"
-#include "TicTacToeGame.hpp"
+#include "game.h"
 
 #include <sstream>
 #include <algorithm>
@@ -92,7 +92,7 @@ string LobbyManager::removePlayerFromLobby(const string& opcode,
     }
 
     auto game = targetLobby->getGame();
-    if (game && game->getIsActive()) {
+    if (game && game->active) {
         int index = 0;
         for (const auto& weak : players) {
             auto player = weak.lock();
@@ -189,7 +189,7 @@ void LobbyManager::handlePlayerDisconnectedFinal(
                 const string opponentLogin = opponent->getLogin();
                 clientManager.sendMessageToUser(
                     opponentLogin, generatePositiveResponse(OPCODE_GAME, OPP_DISCONNECTED));
-                if (game && game->getIsActive()) {
+                if (game && game->active) {
                     const char symbol = index == 0 ? PLAYER_SYMBOL_X : PLAYER_SYMBOL_O;
                     const string payload = string(GAME_ACTION_END) + MESSAGE_DELIMITER +
                         GAME_RESULT_WIN + MESSAGE_DELIMITER + string(1, symbol);
