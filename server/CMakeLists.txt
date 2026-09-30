@@ -1,31 +1,25 @@
 cmake_minimum_required(VERSION 3.22)
-project(TicTacToeServer LANGUAGES C CXX)
+project(TicTacToeServer LANGUAGES C)
 
 include(CTest)
 find_package(Python3 COMPONENTS Interpreter QUIET)
 
-set(CMAKE_CXX_STANDARD 17)
-set(CMAKE_CXX_STANDARD_REQUIRED True)
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_STANDARD_REQUIRED True)
 set(CMAKE_C_EXTENSIONS OFF)
+add_compile_definitions(_POSIX_C_SOURCE=200809L)
+add_compile_options(-Wall -Wextra -Wpedantic)
 
 add_executable(TicTacToeServer
-        src/Main.cpp
+        src/main.c
         src/game.c
-        src/Config.cpp
-        src/Logger.cpp
-        src/ClientConnection.cpp
-        src/ClientManager.cpp
-        src/Constants.cpp
-        src/Lobby.cpp 
-        src/LobbyManager.cpp
-        src/MessageProcessor.cpp
-        src/User.cpp
-        src/UserSession.cpp
-        src/Utils.cpp
-        src/GameManager.cpp
-        src/ServerHandler.cpp
+        src/config.c
+        src/logger.c
+        src/connection.c
+        src/protocol.c
+        src/state.c
+        src/commands.c
+        src/server.c
 )
 
 target_include_directories(TicTacToeServer PRIVATE src)
@@ -35,10 +29,18 @@ if(BUILD_TESTING)
     target_include_directories(game_rules PRIVATE src)
     target_compile_options(game_rules PRIVATE -UNDEBUG)
     add_test(NAME game_rules COMMAND game_rules)
-    add_executable(transport_regression tests/transport_regression.cpp src/ClientConnection.cpp)
+    add_executable(transport_regression tests/transport_regression.c src/connection.c)
     target_include_directories(transport_regression PRIVATE src)
     target_compile_options(transport_regression PRIVATE -UNDEBUG)
     add_test(NAME transport_regression COMMAND transport_regression)
+    add_executable(protocol_unit tests/protocol_unit.c src/protocol.c)
+    target_include_directories(protocol_unit PRIVATE src)
+    target_compile_options(protocol_unit PRIVATE -UNDEBUG)
+    add_test(NAME protocol_unit COMMAND protocol_unit)
+    add_executable(config_unit tests/config_unit.c src/config.c)
+    target_include_directories(config_unit PRIVATE src)
+    target_compile_options(config_unit PRIVATE -UNDEBUG)
+    add_test(NAME config_unit COMMAND config_unit)
 endif()
 
 if(BUILD_TESTING AND Python3_Interpreter_FOUND)

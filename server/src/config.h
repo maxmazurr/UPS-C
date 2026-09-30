@@ -1,0 +1,19 @@
+#ifndef SERVER_CONFIG_H
+#define SERVER_CONFIG_H
+
+#include <stdbool.h>
+
+typedef struct {
+    char ip[64];
+    int port;
+    int lobby_count;
+    int max_players;
+} Config;
+
+/* Load and validate IPv4, port, lobbies_count and max_players.
+ * Missing ip defaults to 0.0.0.0. On failure, *config is unchanged.
+ * Lines are limited to 4095 bytes (excluding newline); NUL bytes are invalid.
+ */
+bool config_load(Config *config, const char *path);
+
+#endif

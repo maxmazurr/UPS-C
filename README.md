@@ -1,21 +1,19 @@
 # UPS-C
 
-Two-player five-in-a-row on a 10×10 board: Python desktop client and a TCP server
-being migrated from C++17 to C11, one module at a time.
+Two-player five-in-a-row on a 10×10 board: Python desktop client and a C11 TCP server.
 X starts. Five or more consecutive pieces wins horizontally, vertically or diagonally.
 A full board without a winning line is a draw.
 
 ## Layout
 
 - `client/` — Python 3.10+ desktop client using CustomTkinter; networking is standard-library only.
-- `server/` — C++17 server with a C11 game module, built with CMake.
+- `server/` — C11 server using POSIX sockets, built with CMake.
 
 The tested C++/Python baseline is tagged `cpp-python-baseline-2026-09-30`.
-Migration progress and module order are in [docs/c-migration.md](docs/c-migration.md).
+Module responsibilities and validation are in [docs/c-migration.md](docs/c-migration.md).
 The C++/Python backup is kept in [maxmazurr/UPS](https://github.com/maxmazurr/UPS).
-This repository continues the migration as a guided learning project: the learner
-writes small functions and the assistant reviews them. Start with
-[the first exercise](docs/learning.md).
+The user requested completing the migration before guided learning. The optional
+[first exercise](docs/learning.md) is retained for later study.
 
 ## Build the server
 
@@ -25,7 +23,7 @@ cmake --build server/build
 ctest --test-dir server/build --output-on-failure
 ```
 
-The server runs on Linux (or WSL), using C11/C++17 and BSD sockets without network
+The server runs on Linux (or WSL), using C11 and BSD sockets without network
 or serialization dependencies. Python 3 is optional for the TCP regression test;
 no Python packages are needed. Run from `server/` so `config.txt` is found:
 
@@ -49,8 +47,22 @@ Sessions survive disconnection for 120 seconds. Lost players pause the game;
 reconnect restores the room, board and turn. Wins, draws, leaving and final expiry
 return both players to the general lobby. Three rejected commands close a connection.
 All game/session state belongs to the single event loop; no mutexes or worker threads
-are required. The full test suite includes a real-clock test taking about 123 seconds;
+are required. An isolated logger process prevents blocked stdout or log files from
+stalling the event loop. Users, sessions and rooms occupy bounded tables with stable
+addresses; connections explicitly own their socket and bounded byte buffers.
+Configuration lines are capped at 4095 bytes, with strict numeric bounds.
+The full test suite includes a real-clock test taking about 123 seconds;
 use `ctest --test-dir server/build -LE slow --output-on-failure` for the quick suite.
+
+For ASan/UBSan, configure a separate build:
+
+```sh
+cmake -S server -B server/build/sanitize -DCMAKE_BUILD_TYPE=Debug \
+  -DCMAKE_C_FLAGS="-Werror -fsanitize=address,undefined -fno-omit-frame-pointer -fno-pie" \
+  -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=address,undefined -no-pie"
+cmake --build server/build/sanitize
+UBSAN_OPTIONS=halt_on_error=1 ctest --test-dir server/build/sanitize --output-on-failure
+```
 
 ## Run the Python client
 

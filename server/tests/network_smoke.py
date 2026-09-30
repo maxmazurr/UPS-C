@@ -32,7 +32,8 @@ def server(*, environment=None, extra_files=None, settings=None, file_limit=None
                                        preexec_fn=limit_files if file_limit is not None else None)
             try:
                 for attempt in range(100):
-                    assert process.poll() is None, "server exited at startup"
+                    assert process.poll() is None, "server exited at startup: " + (
+                        root / "console.log").read_text(errors="replace")
                     try:
                         probe = socket.create_connection(("127.0.0.1", port), .1)
                         probe.close()
