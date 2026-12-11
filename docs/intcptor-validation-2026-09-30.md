@@ -1,5 +1,8 @@
 # InTCPtor validation — 2026-09-30
 
+Historical result. Current C server / guest client verification and the cold-start
+test synchronization adjustment are in [the 2026-10-22 audit](network-validation-2026-10-22.md).
+
 Environment: Ubuntu WSL2, actual C++ server and Python NetworkClient workers.
 External tool: https://github.com/MartinUbl/InTCPtor, locally built without source
 changes. The runner verifies the shared library appears in the server's process
