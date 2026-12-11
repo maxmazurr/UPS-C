@@ -10,3 +10,6 @@ server/build/
 __pycache__/
 .venv/
 client/logs
+dist/
+backups/
+test-logs/
