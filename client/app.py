@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import sys
+import time
 import tkinter as tk
 from pathlib import Path
 
@@ -11,45 +12,102 @@ import customtkinter as ctk
 if __package__:
     from .model import GameState
     from .network import NetworkClient
+    from .session import GuestSession
+    from .event_log import configure_logging, close_logging, logger
+    from .paper_board import MOTION_MODES, PaperBoard, winning_segment
+    from .paper_ui import (ACTION_SIZE, AMBER_INK, BODY_SIZE, GREEN_INK, HEADING_SIZE, INK, MUTED, PAPER,
+                           RED_INK, PaperButton, PaperChoices, PaperEntry, PaperPanel, hand_family)
 else:
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
     from client.model import GameState
     from client.network import NetworkClient
+    from client.session import GuestSession
+    from client.event_log import configure_logging, close_logging, logger
+    from client.paper_board import MOTION_MODES, PaperBoard, winning_segment
+    from client.paper_ui import (ACTION_SIZE, AMBER_INK, BODY_SIZE, GREEN_INK, HEADING_SIZE, INK, MUTED, PAPER,
+                                 RED_INK, PaperButton, PaperChoices, PaperEntry, PaperPanel, hand_family)
 
 
-BG = "#F7F5EF"
-PANEL = "#FFFFFF"
-INK = "#203331"
-MUTED = "#71817D"
-TEAL = "#168C83"
-CORAL = "#E77868"
-LINE = "#DCE5E1"
+# The palette lives in paper_ui.py; these names stay for preview.py and the tests.
+BG = PAPER
+TEAL = "#315F83"
+CORAL = RED_INK
+SERVER_MESSAGES = {
+    "timed out": "The server stopped responding. Use Reconnect to try again.",
+    "Connection timed out": "The server stopped responding. Use Reconnect to try again.",
+    "NAME_IN_USE": "Name already in use. Choose another name, then press Play.",
+    "SESSION_IN_USE": "Your previous connection is still active. Try again shortly.",
+    "SERVER_FULL": "The server is full. Please try again later.",
+    "LOBBY_IS_FULL": "This room is full. Choose another room.",
+    "LOBBY_NOT_FOUND": "This room is no longer available. Refresh the list.",
+    "USER_NOT_IN_LOBBY": "You have already left this room.",
+    "GAME_ALREADY_STARTED": "The game has already started.",
+    "GAME_NOT_STARTED": "Wait for both players to be ready and connected.",
+    "NOT_YOUR_TURN": "Please wait for your turn.",
+    "INVALID_MOVE": "That square is unavailable. Choose an empty square.",
+    "RATE_LIMITED": "Please wait a moment, then try again.",
+    "UNAUTHORIZED": "Please reconnect to the server.",
+    "INVALID_MESSAGE_FORMAT": "The server could not read the request.",
+    "UNKNOWN_OPCODE": "This server needs an update. Restart the rebuilt server.",
+}
+
+CONNECTION_MESSAGES = {
+    "server_unavailable": "Server unavailable. Check Server settings, then press Retry.",
+    "session_busy": "Previous connection is still closing. Wait a moment, then press Retry.",
+    "recovery_expired": "Reconnection timed out. Press Reconnect to try again.",
+    "protocol_error": "Server response not recognized. Check the server version, then try again.",
+}
+SESSION_LOST_NOTICE = ("Previous game unavailable. The server may have restarted or your session expired. "
+                       "Choose a room to play again.")
 
 
 class TicTacToeApp(ctk.CTk):
-    def __init__(self) -> None:
+    def __init__(self, session_path: Path | None = None) -> None:
         super().__init__()
         ctk.set_appearance_mode("light")
-        self.title("Пять в ряд")
+        ctk.set_widget_scaling(1.0)
+        self.title("Tic Tac Toe")
         self.geometry("1120x790")
         self.minsize(900, 690)
         self.configure(fg_color=BG)
 
         self.client: NetworkClient | None = None
+        self._closing_client: NetworkClient | None = None
+        self._pending_connect: bool | None = None
+        self._processing_events = False
+        self._refresh_pending = False
+        self._next_room_request = 0.0
         self.game = GameState()
         self.rooms: tuple[object, ...] = ()
         self.current_room: str | None = None
         self.pending_join: str | None = None
         self.pending_action: str | None = None
-        self.page = "login"
+        self.page = ""
         self.connection_state = "disconnected"
+        self._resume_room = None
         self.notice = ""
-        self.credentials = {"host": "127.0.0.1", "port": "5000", "login": "", "password": "", "display_name": ""}
+        self.session = GuestSession(session_path)
+        self.settings = self.session.settings
         self.form_vars: dict[str, tk.StringVar] = {}
         self._images: dict[str, tk.PhotoImage] = {}
         self._piece_images: dict[str, tk.PhotoImage] = {}
         self._piece_size = 0
+        self._board_snapshot: tuple | None = None
+        self._room_snapshot: tuple | None = None
+        self._room_rows: dict[str, tuple] = {}
         self._canvas_redraw: str | None = None
+        self._skip_board_animation = False
+        self._layout_timer = None
+        self._native_scale = 1.0
+        self._closing = False
+        self._paper_motion = True
+        self._fullscreen = False
+        self._windowed_geometry = "1120x790"
+        self._result_timer = None
+        self._result_board = None
+        self._result_remaining = 0
+        self._recovery_deadline = None
+        self._clock_snapshot = None
         for symbol, filename in (("X", "x.png"), ("O", "o.png")):
             path = Path(__file__).resolve().parent / "assets" / filename
             if path.is_file():
@@ -61,266 +119,702 @@ class TicTacToeApp(ctk.CTk):
         self.grid_columnconfigure(0, weight=1)
         self.grid_rowconfigure(1, weight=1)
         self._build_header()
-        self.body = ctk.CTkFrame(self, fg_color="transparent")
-        self.body.grid(row=1, column=0, sticky="nsew", padx=38, pady=(10, 32))
-        self._show_login()
-        self.after(60, self._poll_network)
+        self.body = PaperPanel(self, ruled=True)
+        self.body.grid(row=1, column=0, sticky="nsew")
+        # Keep one instance of each screen, including its Tk bindings.
+        self._build_login()
+        self._build_rooms()
+        self._build_game()
+        self._build_menu()
+        self._show_menu()
+        self._network_timer = self.after(60, self._poll_network)
         self.protocol("WM_DELETE_WINDOW", self._close)
+        self.bind("<F11>", lambda event: self._toggle_fullscreen())
+        self.bind("<Escape>", self._exit_fullscreen)
+        self.bind("<Configure>", self._schedule_layout, add="+")
 
     def _build_header(self) -> None:
-        header = ctk.CTkFrame(self, fg_color="transparent")
-        header.grid(row=0, column=0, sticky="ew", padx=40, pady=(24, 6))
-        header.grid_columnconfigure(1, weight=1)
-        ctk.CTkLabel(header, text="ПЯТЬ В РЯД", text_color=INK,
-                     font=ctk.CTkFont(size=24, weight="bold")).grid(row=0, column=0, sticky="w")
-        self.connection_label = ctk.CTkLabel(header, text="10 × 10 · первый до пяти",
-                                              text_color=MUTED, font=ctk.CTkFont(size=13))
-        self.connection_label.grid(row=0, column=1, sticky="w", padx=18)
-        self.reconnect_button = ctk.CTkButton(
-            header, text="Подключиться снова", width=154, command=self._reconnect,
-            fg_color=TEAL, hover_color="#11756E", state="disabled",
-        )
-        self.disconnect_button = ctk.CTkButton(
-            header, text="Отключиться", width=112, command=self._disconnect,
-            fg_color="#E9EFEC", hover_color="#DCE7E2", text_color=INK,
-        )
-        self.change_button = ctk.CTkButton(
-            header, text="Сменить аккаунт", width=132, command=self._change_account,
-            fg_color="transparent", hover_color="#E9EFEC", text_color=INK,
-        )
+        header = PaperPanel(self, ruled=True)
+        self.header = header
+        header.grid(row=0, column=0, sticky="ew")
+        header.grid_columnconfigure(6, weight=1, minsize=24)
+        header.grid_rowconfigure(0, minsize=78)
+        status = self.connection_indicator = PaperPanel(header, torn=True)
+        status.grid(row=0, column=0, columnspan=2, sticky="w", padx=(24, 12), pady=12)
+        status.grid_columnconfigure(2, weight=1)
+        self.connection_dot = tk.Canvas(status, width=16, height=22, bg=BG, highlightthickness=0)
+        self.connection_dot.grid(row=0, column=0, padx=(18, 3), pady=(10, 16))
+        self.connection_dot.create_oval(3, 7, 11, 15, tags="status-dot")
+        self.connection_badge = ctk.CTkLabel(status, text="Offline", height=24,
+                                              font=ctk.CTkFont(family=hand_family(), size=ACTION_SIZE))
+        self.connection_badge.grid(row=0, column=1)
+        self.connection_label = ctk.CTkLabel(status, text="Not connected", width=1, height=22,
+                                              anchor="w", justify="left", wraplength=180,
+                                              text_color=MUTED, font=ctk.CTkFont(size=BODY_SIZE))
+        self.connection_label.grid(row=0, column=2, sticky="w", padx=(10, 20), pady=(10, 16))
+        self.reconnect_button = PaperButton(header, text="Reconnect", width=154, command=self._reconnect,
+                                            state="disabled")
+        self.disconnect_button = PaperButton(header, text="Disconnect", width=112, command=self._disconnect)
+        self.change_button = PaperButton(header, text="Change name", width=140, command=self._change_name)
+        self.menu_nav_button = PaperButton(header, text="Menu", width=110, tab=True,
+                                           command=self._show_menu)
+        self.rooms_nav_button = PaperButton(header, text="Rooms", width=110, tab=True,
+                                            command=self._play)
+        self._set_connection_text("Not connected")
+
+    def _toggle_fullscreen(self):
+        if not self._fullscreen:
+            self._windowed_geometry = self.geometry()
+            # CTk temporarily pins maximum size while changing its scale.
+            self.maxsize(round(self.winfo_screenwidth() / self._get_window_scaling()),
+                         round(self.winfo_screenheight() / self._get_window_scaling()))
+        self._fullscreen = not self._fullscreen
+        self.attributes("-fullscreen", self._fullscreen)
+        if not self._fullscreen:
+            self.geometry(self._windowed_geometry)
+        return "break"
+
+    def _exit_fullscreen(self, event=None):
+        if self._fullscreen:
+            return self._toggle_fullscreen()
+
+    def _schedule_layout(self, event):
+        if not self._closing and event.widget in (self, self.body):
+            if self._layout_timer is not None:
+                self.after_cancel(self._layout_timer)
+            self._layout_timer = self.after(100, self._apply_layout)
+
+    def _apply_layout(self):
+        self._layout_timer = None
+        # Window size changes the available board space, never the font/UI scale.
+        physical = self._get_widget_scaling()
+        size = round(max(320 * physical, min(560 * physical,
+                     self.body.winfo_width() - 440 * physical,
+                     self.body.winfo_height() - 180 * physical)))
+        if int(self.canvas.cget("width")) != size:
+            self.canvas.configure(width=size, height=size)
+        self._fit_rooms_panel()
+        if physical == self._native_scale:
+            return
+        ratio = physical / self._native_scale
+        self._native_scale = physical
+        self.header.grid_columnconfigure(6, minsize=round(24 * physical))
+        self.header.grid_rowconfigure(0, minsize=round(78 * physical))
+        self.login_card.grid_columnconfigure(0, minsize=round(440 * physical))
+        self.menu_card.grid_columnconfigure(0, minsize=round(520 * physical))
+        self.game_sidebar.grid_columnconfigure(0, minsize=round(300 * physical))
+        # Native widgets do not follow CTk scaling: keep the board clear of the binding.
+        self.canvas.grid_configure(padx=(round(46 * physical), round(24 * physical)),
+                                   pady=(round(10 * physical), round(28 * physical)))
+        self.connection_dot.scale("all", 0, 0, ratio, ratio)
+        self.connection_dot.configure(width=round(16 * physical), height=round(22 * physical))
 
     def _header_actions(self) -> None:
-        for button in (self.reconnect_button, self.disconnect_button, self.change_button):
+        recovering = self._compact_connection_header()
+        for button in (self.menu_nav_button, self.rooms_nav_button, self.reconnect_button,
+                       self.disconnect_button, self.change_button):
             button.grid_remove()
-        if self.client is None:
+        online = self.client is not None and self.client.connected
+        if self.connection_state != "manual" or recovering:
+            self.menu_nav_button.configure(emphasis=self.page == "menu")
+            self.rooms_nav_button.configure(text="Game" if self.current_room else "Rooms",
+                                            state="normal" if online else "disabled",
+                                            emphasis=self.page in ("rooms", "game"))
+            self.menu_nav_button.grid(row=0, column=2, padx=(0, 8))
+            self.rooms_nav_button.grid(row=0, column=3, padx=(0, 8))
+        if self.client is None and self._pending_connect is None:
             return
-        if self.connection_state == "manual":
+        if self.connection_state == "manual" and not recovering and self.page != "login":
             self.reconnect_button.configure(state="normal")
             self.reconnect_button.grid(row=0, column=2, padx=(0, 8))
-        self.disconnect_button.grid(row=0, column=3, padx=(0, 8))
-        self.change_button.grid(row=0, column=4)
+        self.disconnect_button.grid(row=0, column=4, padx=(0, 8))
+        self.change_button.grid(row=0, column=5)
+
+    def _compact_connection_header(self):
+        recovering = (self.page == "game" and self._result_board is None and
+                      self.connection_state in ("connecting", "reconnecting", "manual", "closed"))
+        explained = bool(self.notice) and self.page in ("login", "rooms") and self.connection_state in (
+            "connecting", "reconnecting", "manual", "auth_error")
+        self.connection_label.grid_remove() if recovering or explained else self.connection_label.grid()
+        return recovering
+
+    def _build_menu(self) -> None:
+        card = self.menu_card = PaperPanel(self.body, width=520, torn=True)
+        card.grid_columnconfigure(0, weight=1, minsize=520)
+        self.menu_title = ctk.CTkLabel(card, text="Tic Tac Toe", text_color=INK,
+                         font=ctk.CTkFont(family=hand_family(), size=HEADING_SIZE, weight="bold"))
+        self.menu_title.grid(row=0, column=0, padx=48, pady=(36, 24))
+        self.menu_play_button = PaperButton(card, text="Play", emphasis=True, height=64,
+                                              command=self._play,
+                                              font=ctk.CTkFont(family=hand_family(), size=ACTION_SIZE, weight="bold"))
+        self.menu_play_button.grid(row=1, column=0, sticky="ew", padx=48, pady=(0, 8))
+        self.menu_rooms_button = PaperButton(card, text="Server settings", width=340, height=52,
+                                               command=self._server_settings)
+        self.menu_rooms_button.grid(row=2, column=0, sticky="ew", padx=48, pady=(0, 48))
+
+    def _show_menu(self) -> None:
+        if self.page == "login":
+            for key, variable in self.form_vars.items():
+                self.settings[key] = variable.get()
+        if self.page != "menu":
+            self._clear_body()
+            self.page = "menu"
+            self.menu_card.place(relx=0.5, rely=0.44, anchor="center")
+        self._refresh()
+        self.menu_play_button.focus_set()
+
+    def _play(self) -> None:
+        if self.client is not None and self.client.connected:
+            if self.current_room:
+                self._show_game()
+            else:
+                self._show_rooms()
+                self._request_rooms()
+        else:
+            self._show_login()
+
+    def _server_settings(self) -> None:
+        self._show_login()
+        if not self.connection_expanded:
+            self._toggle_connection()
 
     def _set_connection_text(self, text: str, color: str = MUTED) -> None:
         self.connection_label.configure(text=text, text_color=color)
+        badge, dot_color = {
+            "connected": ("Online", GREEN_INK),
+            "connecting": ("Connecting", AMBER_INK),
+            "reconnecting": ("Reconnecting", AMBER_INK),
+            "auth_error": ("Offline", CORAL),
+            "manual": ("Offline", CORAL),
+        }.get(self.connection_state, ("Offline", MUTED))
+        self.connection_badge.configure(text=badge, text_color=dot_color)
+        self.connection_dot.itemconfigure("status-dot", fill=dot_color, outline=dot_color)
 
     def _clear_body(self) -> None:
+        self._cancel_result_view()
+        if self.page == "game":
+            self.canvas.pause()
+            self.canvas.preview(None)
         for child in self.body.winfo_children():
-            child.destroy()
+            child.pack_forget()
+            child.place_forget()
+
+    def _build_login(self) -> None:
+        card = self.login_card = PaperPanel(self.body, width=440, binding=True, torn=True)
+        card.grid_columnconfigure(0, weight=1, minsize=440)
+        self.form_title = ctk.CTkLabel(card, text="Play", text_color=INK,
+                                     font=ctk.CTkFont(family=hand_family(), size=HEADING_SIZE))
+        self.form_title.grid(row=0, column=0, sticky="w", padx=36, pady=(20, 18))
+        self.connection_expanded = False
+        form = PaperPanel(card)
+        form.grid(row=1, column=0, sticky="ew", padx=36)
+        form.grid_columnconfigure(0, weight=1)
+        self.connection_fields = PaperPanel(card)
+        self.connection_fields.grid(row=4, column=0, sticky="ew", padx=36)
+        self.connection_fields.grid_columnconfigure(0, weight=1)
+        self.connection_fields.grid_columnconfigure(1, minsize=112)
+        self.form_vars = {}
+        self.form_entries = {}
+        for key, label in (("name", "Your name"), ("host", "Server address"), ("port", "Port")):
+            connection = key in ("host", "port")
+            parent = self.connection_fields if connection else form
+            group = PaperPanel(parent)
+            group.grid(row=0, column=(key == "port") if connection else 0,
+                       sticky="ew", padx=(0, 8) if key == "host" else 0, pady=(0, 8))
+            ctk.CTkLabel(group, text=label, height=18, text_color=INK,
+                         font=ctk.CTkFont(size=BODY_SIZE)).pack(anchor="w", pady=(0, 6))
+            value = self.form_vars[key] = tk.StringVar(value=self.settings[key])
+            entry = self.form_entries[key] = PaperEntry(
+                group, textvariable=value, width=112 if key == "port" else 280)
+            entry.pack(fill="x")
+            entry.bind("<Return>", lambda event: self.join_server_button.invoke())
+        self.join_server_button = PaperButton(
+            card, text="Play", command=self._connect, height=56, emphasis=True,
+            font=ctk.CTkFont(family=hand_family(), size=ACTION_SIZE))
+        self.join_server_button.grid(row=2, column=0, sticky="ew", padx=32, pady=(12, 10))
+        self.connection_toggle = PaperButton(
+            card, text="Server settings  +", command=self._toggle_connection,
+            height=38, font=ctk.CTkFont(family=hand_family(), size=BODY_SIZE))
+        self.connection_toggle.grid(row=3, column=0, sticky="ew", padx=36, pady=(0, 8))
+        self.form_notice = ctk.CTkLabel(card, text=self.notice, height=18, text_color=CORAL,
+                                      wraplength=368, justify="left", anchor="w",
+                                      font=ctk.CTkFont(family=hand_family(), size=BODY_SIZE))
+        self.form_notice.grid(row=5, column=0, sticky="ew", padx=36, pady=(0, 16))
+        self.connection_fields.grid_remove()
+
+    def _toggle_connection(self) -> None:
+        self.connection_expanded = not self.connection_expanded
+        if self.connection_expanded:
+            self.connection_fields.grid()
+        else:
+            self.connection_fields.grid_remove()
+        self.connection_toggle.configure(text="Server settings  −" if self.connection_expanded
+                                          else "Server settings  +")
 
     def _show_login(self) -> None:
-        self.page = "login"
-        self._clear_body()
-        card = ctk.CTkFrame(self.body, width=430, fg_color=PANEL, corner_radius=22, border_width=1, border_color=LINE)
-        card.place(relx=0.5, rely=0.48, anchor="center")
-        ctk.CTkLabel(card, text="Добро пожаловать", text_color=INK,
-                     font=ctk.CTkFont(size=25, weight="bold")).pack(anchor="w", padx=32, pady=(30, 4))
-        ctk.CTkLabel(card, text="Подключитесь к серверу и выберите комнату.", text_color=MUTED,
-                     font=ctk.CTkFont(size=13)).pack(anchor="w", padx=32, pady=(0, 20))
-        self.form_vars = {}
-        fields = (("host", "Адрес сервера"), ("port", "Порт"), ("login", "Логин"),
-                  ("password", "Пароль"), ("display_name", "Отображаемое имя · для регистрации"))
-        for key, label in fields:
-            ctk.CTkLabel(card, text=label, text_color=INK, font=ctk.CTkFont(size=12, weight="bold")) \
-                .pack(anchor="w", padx=32, pady=(7, 4))
-            value = tk.StringVar(value=self.credentials[key])
-            self.form_vars[key] = value
-            ctk.CTkEntry(card, textvariable=value, height=40, corner_radius=10,
-                         show="•" if key == "password" else "") \
-                .pack(fill="x", padx=32)
-        self.form_notice = ctk.CTkLabel(card, text=self.notice, text_color=CORAL,
-                                         wraplength=360, justify="left", font=ctk.CTkFont(size=12))
-        self.form_notice.pack(anchor="w", padx=32, pady=(12, 0))
-        actions = ctk.CTkFrame(card, fg_color="transparent")
-        actions.pack(fill="x", padx=32, pady=(16, 30))
-        self.login_button = ctk.CTkButton(actions, text="Войти", command=self._login,
-                                          fg_color=TEAL, hover_color="#11756E", height=42)
-        self.login_button.pack(side="left", fill="x", expand=True, padx=(0, 6))
-        self.register_button = ctk.CTkButton(actions, text="Создать аккаунт", command=self._register_account,
-                                             fg_color="#E9EFEC", hover_color="#DCE7E2",
-                                             text_color=INK, height=42)
-        self.register_button.pack(side="left", fill="x", expand=True, padx=(6, 0))
+        if self.page != "login":
+            self._clear_body()
+            self.page = "login"
+            self.login_card.place(relx=0.5, rely=0.5, anchor="center")
+            self.form_entries["name"].focus_set()
+        for key, variable in self.form_vars.items():
+            variable.set(self.settings[key])
+        self._refresh()
+
+    def _refresh(self) -> None:
+        if self._processing_events:
+            self._refresh_pending = True
+            return
+        self._refresh_pending = False
         self._header_actions()
+        if self.page == "menu":
+            online = self.client is not None and self.client.connected
+            self.menu_rooms_button.configure(state="disabled" if online else "normal")
+        elif self.page == "login":
+            self.form_notice.configure(text=self._notice_text())
+            busy = self._pending_connect is not None or (self.client is not None and
+                    self.connection_state in ("connecting", "connected", "reconnecting"))
+            state = "disabled" if busy else "normal"
+            cancellable = busy and self.connection_state in ("connecting", "reconnecting")
+            self.join_server_button.configure(
+                text="Cancel" if cancellable else "Retry" if self.connection_state == "manual" else "Play",
+                state="normal" if cancellable else state)
+            if not getattr(self, "_is_preview", False):
+                self.join_server_button.configure(command=self._disconnect if cancellable else self._connect)
+            self.connection_toggle.configure(state=state)
+            for entry in self.form_entries.values():
+                entry.configure(state=state)
+        elif self.page == "rooms":
+            self._render_rooms()
+            self._update_room_notice()
+        elif self.page == "game":
+            self._update_game()
+
+    def _close_client(self) -> None:
+        if self.client is not None:
+            self.client.close()
+            self._closing_client = self.client
 
     def _read_form(self) -> bool:
         for key, variable in self.form_vars.items():
-            self.credentials[key] = variable.get()
+            self.settings[key] = variable.get().strip()
         try:
-            port = int(self.credentials["port"])
+            port = int(self.settings["port"])
             if not 1 <= port <= 65535:
                 raise ValueError
         except ValueError:
-            self.notice = "Введите порт от 1 до 65535."
+            if not self.connection_expanded:
+                self._toggle_connection()
+            self.notice = "Enter a port from 1 to 65535."
             self._show_login()
             return False
         return True
 
-    def _connect(self, register: bool) -> None:
-        if self.client is not None:
-            self.client.close()
-            self.client = None
+    def _connect(self) -> None:
+        self._close_client()
+        self.client = None
+        self._pending_connect = None
+        self.connection_state = "disconnected"
+        self._set_connection_text("Not connected")
         if not self._read_form():
+            return
+        if self._closing_client is not None and self._closing_client.running:
+            self._pending_connect = True
+            self.connection_state = "connecting"
+            self.notice = "Closing the previous connection…"
+            self._set_connection_text(self.notice, MUTED)
+            self._refresh()
             return
         self.notice = ""
         try:
-            client = NetworkClient(self.credentials["host"], int(self.credentials["port"]))
-            client.start(self.credentials["login"], self.credentials["password"],
-                         self.credentials["display_name"] or None, register)
+            client = NetworkClient(self.settings["host"], int(self.settings["port"]))
+            key = self.session.prepare(client.host, client.port, self.settings["name"])
+            client.start_guest(self.settings["name"], key)
         except (ValueError, OSError) as exc:
             self.notice = str(exc)
+            self._set_connection_text("Could not connect", CORAL)
             self._show_login()
             return
         self.client = client
         self.connection_state = "connecting"
         self.pending_action = None
-        self._set_connection_text("Подключение…", TEAL)
-        self._header_actions()
-        self.login_button.configure(state="disabled")
-        self.register_button.configure(state="disabled")
+        self._set_connection_text("Connecting to server…", MUTED)
+        self._refresh()
 
-    def _login(self) -> None:
-        self._connect(False)
+    def _build_rooms(self) -> None:
+        panel = self.rooms_panel = PaperPanel(self.body, torn=True, width=920, height=640)
+        panel.pack_propagate(False)
+        top = PaperPanel(panel)
+        top.pack(fill="x", padx=36, pady=(25, 12))
+        ctk.CTkLabel(top, text="Rooms", text_color=INK,
+                     font=ctk.CTkFont(family=hand_family(), size=HEADING_SIZE, weight="bold")).pack(side="left")
+        self.rooms_refresh_button = PaperButton(top, text="Refresh", width=128, command=self._request_rooms)
+        self.rooms_refresh_button.pack(side="right")
+        self.room_scroll = ctk.CTkScrollableFrame(
+            panel, fg_color="transparent", corner_radius=0,
+            scrollbar_button_color="#B3B7AD", scrollbar_button_hover_color="#858E83")
+        self.room_scroll.pack(fill="both", expand=True, padx=24, pady=(0, 24))
+        self.room_scroll.grid_columnconfigure(0, weight=1)
+        self.room_list = PaperPanel(self.room_scroll)
+        self.room_list.grid(row=0, column=0, sticky="nsew")
+        self.room_scroll._parent_canvas.bind("<Configure>", self._fit_room_paper, add="+")
+        self.room_list.grid_columnconfigure(0, weight=1)
+        self.empty_rooms_label = ctk.CTkLabel(self.room_list, text="No rooms yet. Try Refresh.",
+                                             text_color=MUTED,
+                                             font=ctk.CTkFont(family=hand_family(), size=ACTION_SIZE))
+        self.room_notice_sheet = PaperPanel(panel, torn=True)
+        self.room_notice = ctk.CTkLabel(self.room_notice_sheet, text="", text_color=CORAL,
+                                         font=ctk.CTkFont(family=hand_family(), size=ACTION_SIZE),
+                                         wraplength=540, justify="left", anchor="w")
+        self.room_notice.pack(fill="x", padx=20, pady=(12, 18))
 
-    def _register_account(self) -> None:
-        self._connect(True)
+    def _fit_room_paper(self, event) -> None:
+        if not self._closing:
+            self.room_scroll.grid_rowconfigure(0, minsize=event.height)
+
+    def _fit_rooms_panel(self) -> None:
+        scale = self._get_widget_scaling()
+        size = (round(min(920, max(640, self.body.winfo_width() / scale - 48))),
+                round(min(640, max(320, self.body.winfo_height() / scale - 48))))
+        if size != (self.rooms_panel.cget("width"), self.rooms_panel.cget("height")):
+            self.rooms_panel.configure(width=size[0], height=size[1])
+
+    def _update_room_notice(self) -> None:
+        text = self._notice_text()
+        self.room_notice.configure(text=text)
+        if text:
+            self.room_notice_sheet.pack(fill="x", padx=28, pady=(0, 26))
+        else:
+            self.room_notice_sheet.pack_forget()
 
     def _show_rooms(self) -> None:
-        self.page = "rooms"
-        self._clear_body()
-        panel = ctk.CTkFrame(self.body, fg_color=PANEL, corner_radius=20, border_width=1, border_color=LINE)
-        panel.pack(fill="both", expand=True, padx=120, pady=22)
-        top = ctk.CTkFrame(panel, fg_color="transparent")
-        top.pack(fill="x", padx=28, pady=(25, 10))
-        ctk.CTkLabel(top, text="Комнаты", text_color=INK,
-                     font=ctk.CTkFont(size=24, weight="bold")).pack(side="left")
-        ctk.CTkButton(top, text="Обновить", width=105, command=self._request_rooms,
-                      fg_color="#E9EFEC", hover_color="#DCE7E2", text_color=INK).pack(side="right")
-        ctk.CTkLabel(panel, text="Выберите комнату и дождитесь соперника.", text_color=MUTED,
-                     font=ctk.CTkFont(size=13)).pack(anchor="w", padx=30, pady=(0, 14))
-        self.room_list = ctk.CTkScrollableFrame(panel, fg_color="transparent")
-        self.room_list.pack(fill="both", expand=True, padx=18, pady=(0, 14))
-        self.room_notice = ctk.CTkLabel(panel, text=self.notice, text_color=CORAL,
-                                         font=ctk.CTkFont(size=12))
-        self.room_notice.pack(anchor="w", padx=30, pady=(0, 20))
-        self._render_rooms()
-        self._header_actions()
+        if self.page != "rooms":
+            self._clear_body()
+            self.page = "rooms"
+            self._fit_rooms_panel()
+            self.rooms_panel.place(relx=0.5, rely=0.5, anchor="center")
+            self.rooms_refresh_button.focus_set()
+        self._refresh()
 
     def _render_rooms(self) -> None:
-        if not hasattr(self, "room_list") or not self.room_list.winfo_exists():
+        if self.page != "rooms":
             return
-        for child in self.room_list.winfo_children():
-            child.destroy()
+        online = self.client is not None and self.client.connected
+        snapshot = (self.rooms, self.pending_action, online)
+        if snapshot == self._room_snapshot:
+            return
+        self._room_snapshot = snapshot
+        self.rooms_refresh_button.configure(state="normal" if online else "disabled")
+        names = {room.name for room in self.rooms}
+        if names != set(self._room_rows):
+            self.room_scroll._parent_canvas.yview_moveto(0)
+        for name in tuple(self._room_rows):
+            if name not in names:
+                self._room_rows.pop(name)[0].destroy()
         if not self.rooms:
-            ctk.CTkLabel(self.room_list, text="Комнат пока нет. Нажмите «Обновить».",
-                         text_color=MUTED, font=ctk.CTkFont(size=14)).pack(pady=32)
+            self.empty_rooms_label.configure(text="No rooms yet. Try Refresh." if online else
+                                             "Connect to the server to see rooms.")
+            self.empty_rooms_label.grid(row=0, column=0, pady=32)
             return
-        for room in self.rooms:
-            row = ctk.CTkFrame(self.room_list, fg_color="#F8FAF8", corner_radius=12)
-            row.pack(fill="x", padx=5, pady=5)
-            ctk.CTkLabel(row, text=room.name, text_color=INK, width=150, anchor="w",
-                         font=ctk.CTkFont(size=15, weight="bold")).pack(side="left", padx=(16, 6), pady=14)
-            players = ", ".join(room.players) if room.players else "Свободна"
-            ctk.CTkLabel(row, text=f"{room.count}/{room.capacity} · {players}", text_color=MUTED,
-                         anchor="w", font=ctk.CTkFont(size=12)).pack(side="left", fill="x", expand=True)
-            label = "Игра идёт" if room.has_game else "Войти"
-            button = ctk.CTkButton(row, text=label, width=100, command=lambda name=room.name: self._join(name),
-                                   fg_color=TEAL, hover_color="#11756E", state="disabled" if self.pending_action
-                                   or room.has_game or room.count >= room.capacity
-                                   or not self.client or not self.client.connected else "normal")
-            button.pack(side="right", padx=12, pady=9)
+        self.empty_rooms_label.grid_remove()
+        for index, room in enumerate(self.rooms):
+            if room.name not in self._room_rows:
+                row = PaperPanel(self.room_list, torn=True)
+                row.grid_columnconfigure(0, weight=1)
+                title = room.name if len(room.name) <= 24 else room.name[:23] + "…"
+                ctk.CTkLabel(row, text=title, text_color=INK, width=1, anchor="w",
+                             font=ctk.CTkFont(family=hand_family(), size=ACTION_SIZE)).grid(
+                                 row=0, column=0, sticky="ew", padx=(24, 12), pady=(14, 0))
+                players_label = ctk.CTkLabel(row, text="", width=1, text_color=MUTED,
+                                             anchor="w", font=ctk.CTkFont(size=BODY_SIZE))
+                players_label.grid(row=1, column=0, sticky="ew", padx=(24, 12), pady=(0, 18))
+                row.room_state = ctk.CTkLabel(row, text="", width=108, anchor="w",
+                                             font=ctk.CTkFont(family=hand_family(), size=ACTION_SIZE))
+                row.room_state.grid(row=0, column=1, rowspan=2, padx=(6, 12))
+                button = PaperButton(row, width=120, command=lambda name=room.name: self._join(name),
+                                       emphasis=True)
+                button.grid(row=0, column=2, rowspan=2, padx=(0, 18), pady=(12, 18))
+                self._room_rows[room.name] = row, players_label, button, None
+            row, players_label, button, previous = self._room_rows[room.name]
+            disabled = bool(self.pending_action or room.has_game or room.count >= room.capacity or not online)
+            view = (index, room, disabled)
+            if view == previous:
+                continue
+            row.grid(row=index, column=0, sticky="ew", padx=6, pady=(0, 8))
+            players = ", ".join(room.players)
+            if len(players) > 24:
+                players = players[:23] + "…"
+            players_label.configure(text=f"{room.count} / {room.capacity}" +
+                                    (f" · {players}" if players else " players"))
+            state = "Playing" if room.has_game else "Full" if room.count >= room.capacity else (
+                    "1 spot left" if room.count else "Open")
+            row.room_state.configure(text=state, text_color=CORAL if room.has_game else
+                                     MUTED if room.count >= room.capacity else GREEN_INK)
+            label = "Joining…" if self.pending_join == room.name else "Join"
+            button.configure(text=label, state="disabled" if disabled else "normal")
+            self._room_rows[room.name] = row, players_label, button, view
 
-    def _show_game(self) -> None:
-        self.page = "game"
-        self._clear_body()
-        layout = ctk.CTkFrame(self.body, fg_color="transparent")
-        layout.pack(fill="both", expand=True)
+    def _build_game(self) -> None:
+        # Same ruled desk and torn, bound sheets as the menu and sign-in screens.
+        layout = self.game_panel = PaperPanel(self.body, ruled=True)
         layout.grid_columnconfigure(0, weight=1)
+        layout.grid_columnconfigure(3, weight=1)
         layout.grid_rowconfigure(0, weight=1)
-        board_panel = ctk.CTkFrame(layout, fg_color=PANEL, corner_radius=18, border_width=1, border_color=LINE)
-        board_panel.grid(row=0, column=0, sticky="nsew", padx=(0, 18))
-        board_panel.grid_rowconfigure(0, weight=1)
-        board_panel.grid_columnconfigure(0, weight=1)
-        self.canvas = tk.Canvas(board_panel, width=620, height=620, bg=BG, highlightthickness=0,
-                                cursor="hand2")
-        self.canvas.grid(row=0, column=0, sticky="nsew", padx=14, pady=14)
+        layout.grid_rowconfigure(2, weight=1)
+        board_panel = self.board_panel = PaperPanel(layout, torn=True, binding=True)
+        board_panel.grid(row=1, column=1, padx=(0, 24))
+        heading = PaperPanel(board_panel)
+        heading.grid(row=0, column=0, sticky="ew", padx=(48, 24), pady=(18, 2))
+        self.board_rule = ctk.CTkLabel(heading, text="Five in a row", text_color=INK,
+                                        font=ctk.CTkFont(family=hand_family(), size=ACTION_SIZE))
+        self.board_rule.pack(side="left")
+        ctk.CTkLabel(heading, text="10 × 10", text_color=MUTED,
+                     font=ctk.CTkFont(size=BODY_SIZE)).pack(side="right")
+        self.canvas = PaperBoard(board_panel, width=400, height=400, cursor="hand2")
+        # The left margin clears the sheet's binding holes and red margin line.
+        self.canvas.grid(row=1, column=0, padx=(46, 24), pady=(10, 28))
         self.canvas.bind("<Button-1>", self._board_click)
         self.canvas.bind("<Configure>", self._schedule_board_redraw)
+        self.canvas.bind("<Motion>", self._board_hover)
+        self.canvas.bind("<Leave>", lambda event: self.canvas.preview(None))
+        side = self.game_sidebar = PaperPanel(layout, torn=True, width=300)
+        side.grid(row=1, column=2, sticky="n")
+        side.grid_columnconfigure(0, weight=1, minsize=300)
+        self.room_title = ctk.CTkLabel(side, text=self.current_room or "Room", text_color=INK,
+                                       height=30, wraplength=240, justify="left",
+                                       font=ctk.CTkFont(family=hand_family(), size=ACTION_SIZE, weight="bold"))
+        self.room_title.grid(row=0, column=0, sticky="ew", padx=24, pady=(18, 6))
+        status_card = self.turn_status_card = PaperPanel(side, torn=True)
+        status_card.grid(row=1, column=0, sticky="ew", padx=24)
+        status_card.grid_columnconfigure(1, weight=1)
+        self.turn_mark = ctk.CTkLabel(status_card, text="—", width=38, text_color=INK,
+                                       font=ctk.CTkFont(family=hand_family(), size=HEADING_SIZE, weight="bold"))
+        self.turn_mark.grid(row=0, column=0, padx=(16, 4), pady=(10, 14))
+        self.game_status = ctk.CTkLabel(status_card, text="", height=30, text_color=INK, wraplength=164, justify="left",
+                                        font=ctk.CTkFont(family=hand_family(), size=ACTION_SIZE))
+        self.game_status.grid(row=0, column=1, sticky="w", padx=(0, 18), pady=(10, 14))
+        self.opponent_status = ctk.CTkLabel(status_card, text="", height=32, text_color=MUTED, wraplength=220, justify="left",
+                                            font=ctk.CTkFont(size=BODY_SIZE))
+        self.opponent_status.grid(row=1, column=0, columnspan=2, sticky="ew", padx=16, pady=(0, 12))
+        self.recovery_button = PaperButton(status_card, text="Reconnect", height=40,
+                                            command=self._reconnect)
+        self.recovery_button.grid(row=2, column=0, columnspan=2, sticky="ew", padx=14, pady=(0, 12))
+        self.recovery_button.grid_remove()
+        players = PaperPanel(side)
+        players.grid(row=2, column=0, sticky="ew", padx=16, pady=(4, 0))
+        players.grid_columnconfigure(0, weight=1)
+        self.player_cards, self.player_names, self.player_states, self.player_marks = [], [], [], []
+        for index in range(2):
+            card = PaperPanel(players, torn=True)
+            card.grid(row=index, column=0, sticky="ew", pady=(0, 2))
+            card.grid_columnconfigure(1, weight=1)
+            mark = ctk.CTkLabel(card, text="—", width=30, text_color=INK,
+                               font=ctk.CTkFont(family=hand_family(), size=24, weight="bold"))
+            mark.grid(row=0, column=0, rowspan=2, padx=(16, 8), pady=(8, 12))
+            name = ctk.CTkLabel(card, text="", anchor="w", height=20, text_color=INK,
+                               font=ctk.CTkFont(family=hand_family(), size=BODY_SIZE))
+            name.grid(row=0, column=1, sticky="ew", padx=(0, 16), pady=(8, 0))
+            state = ctk.CTkLabel(card, text="", anchor="w", height=18, text_color=MUTED,
+                                font=ctk.CTkFont(size=BODY_SIZE))
+            state.grid(row=1, column=1, sticky="ew", padx=(0, 16), pady=(0, 12))
+            self.player_cards.append(card)
+            self.player_names.append(name)
+            self.player_states.append(state)
+            self.player_marks.append(mark)
+        self.ready_button = PaperButton(side, text="Ready to play", command=self._ready,
+                                          emphasis=True, height=52)
+        self.ready_button.grid(row=3, column=0, sticky="ew", padx=24, pady=(10, 4))
+        self.leave_button = PaperButton(side, text="Leave room", command=self._leave, height=52)
+        self.leave_button.grid(row=4, column=0, sticky="ew", padx=24)
+        self.game_notice = ctk.CTkLabel(side, text=self.notice, height=18, text_color=CORAL, wraplength=240,
+                                        justify="left", font=ctk.CTkFont(family=hand_family(), size=BODY_SIZE))
+        self.game_notice.grid(row=5, column=0, sticky="ew", padx=24, pady=(8, 0))
+        ctk.CTkLabel(side, text="Animation", height=18, text_color=MUTED,
+                     font=ctk.CTkFont(size=BODY_SIZE)).grid(
+                         row=6, column=0, sticky="w", padx=24, pady=(14, 4))
+        self.motion_control = PaperChoices(side, values=MOTION_MODES,
+                                            command=self._set_motion, height=38)
+        self.motion_control.grid(row=7, column=0, sticky="ew", padx=24, pady=(0, 22))
+        self.motion_control.set(MOTION_MODES[0])
+        self._game_controls = tuple(side.winfo_children())
+        self.result_card = PaperPanel(side)
+        self.result_card.grid_columnconfigure(0, weight=1)
+        self.result_mark = ctk.CTkLabel(
+            self.result_card, text="", height=64, text_color=INK,
+            font=ctk.CTkFont(family=hand_family(), size=48, weight="bold"))
+        self.result_mark.grid(row=0, column=0, padx=24, pady=(28, 0))
+        self.result_title = ctk.CTkLabel(
+            self.result_card, text="", text_color=INK, wraplength=252,
+            font=ctk.CTkFont(family=hand_family(), size=HEADING_SIZE))
+        self.result_title.grid(row=1, column=0, padx=24, pady=(2, 8))
+        self.result_detail = ctk.CTkLabel(
+            self.result_card, text="", text_color=MUTED, wraplength=240,
+            font=ctk.CTkFont(size=BODY_SIZE))
+        self.result_detail.grid(row=2, column=0, padx=24, pady=(0, 24))
+        self.result_back_button = PaperButton(
+            self.result_card, text="Back to rooms", height=52,
+            command=self._finish_result_view)
+        self.result_back_button.grid(row=3, column=0, sticky="ew", padx=24)
+        self.result_countdown = ctk.CTkLabel(
+            self.result_card, text="", text_color=MUTED,
+            font=ctk.CTkFont(size=BODY_SIZE))
+        self.result_countdown.grid(row=4, column=0, padx=24, pady=(8, 24))
 
-        side = ctk.CTkFrame(layout, fg_color=PANEL, corner_radius=18, border_width=1, border_color=LINE,
-                            width=290)
-        side.grid(row=0, column=1, sticky="ns")
-        side.grid_propagate(False)
-        ctk.CTkLabel(side, text="КОМНАТА", text_color=MUTED,
-                     font=ctk.CTkFont(size=11, weight="bold")).pack(anchor="w", padx=22, pady=(25, 4))
-        self.room_title = ctk.CTkLabel(side, text=self.current_room or "Комната", text_color=INK,
-                                       font=ctk.CTkFont(size=21, weight="bold"))
-        self.room_title.pack(anchor="w", padx=22)
-        ctk.CTkFrame(side, height=1, fg_color=LINE).pack(fill="x", padx=22, pady=18)
-        self.game_status = ctk.CTkLabel(side, text="", text_color=INK, wraplength=240, justify="left",
-                                        font=ctk.CTkFont(size=15, weight="bold"))
-        self.game_status.pack(anchor="w", padx=22)
-        self.opponent_status = ctk.CTkLabel(side, text="", text_color=MUTED, wraplength=240, justify="left",
-                                            font=ctk.CTkFont(size=12))
-        self.opponent_status.pack(anchor="w", padx=22, pady=(9, 0))
-        self.ready_button = ctk.CTkButton(side, text="Готов", command=self._ready,
-                                          fg_color=TEAL, hover_color="#11756E", height=44)
-        self.ready_button.pack(fill="x", padx=22, pady=(26, 9))
-        self.leave_button = ctk.CTkButton(side, text="Покинуть комнату", command=self._leave,
-                                          fg_color="#E9EFEC", hover_color="#DCE7E2",
-                                          text_color=INK, height=42)
-        self.leave_button.pack(fill="x", padx=22)
-        self.game_notice = ctk.CTkLabel(side, text=self.notice, text_color=CORAL, wraplength=240,
-                                        justify="left", font=ctk.CTkFont(size=12))
-        self.game_notice.pack(anchor="w", padx=22, pady=(16, 0))
-        self._update_game()
-        self._header_actions()
+    def _set_motion(self, mode):
+        self._paper_motion = mode != "Off"
+        self.canvas.set_motion(mode)
+
+    def _show_game(self) -> None:
+        if self.page != "game":
+            self._clear_body()
+            self.page = "game"
+            self.game_panel.pack(fill="both", expand=True)
+        self._refresh()
 
     def _update_game(self) -> None:
         if self.page != "game":
             return
+        if self._result_board is not None:
+            return
         self.room_title.configure(text=self.current_room or self.game.room_name)
+        recovery = self._game_recovery_text()
         if self.game.result:
-            status = self.game.result
-            color = TEAL if "Побед" in status else INK
+            status = self._result_text()
+            color = TEAL if "win" in status.lower() else INK
         elif self.game.phase == "ACTIVE":
-            status = ("Восстановление игры…" if self.game.turn is None else
-                      "Ваш ход" if self.game.is_my_turn() else "Ход соперника")
+            status = ("Restoring the game…" if self.game.turn is None else
+                      "Your turn" if self.game.is_my_turn() else "Their turn")
             color = TEAL if self.game.is_my_turn() else INK
-            if self.game.symbol:
-                status += f" · вы играете {self.game.symbol}"
-        elif self.game.phase == "PAUSED" or self.game.opponent_status in ("SHORT_LOSS", "LONG_LOSS", "DISCONNECTED"):
-            status, color = "Пауза · ожидание соперника", CORAL
+        elif self.game.opponent_status == "LONG_LOSS":
+            status, color = "Game paused", CORAL
+        elif self.game.phase == "PAUSED" or self.game.opponent_status in ("SHORT_LOSS", "DISCONNECTED"):
+            status, color = "Game paused", CORAL
         else:
-            status, color = "Ожидание игроков", INK
+            status, color = "Waiting for players", INK
         self.game_status.configure(text=status, text_color=color)
-        if self.game.phase == "WAITING":
-            room = next((room for room in self.rooms if room.name == self.current_room), None)
-            players = ", ".join(room.players) if room else self.game.opponent_login
-            self.opponent_status.configure(
-                text=f"Вы: {'готовы' if self.game.self_ready else 'не готовы'}\n"
-                     f"Игроки: {players or 'ожидаем'}"
-            )
-        elif self.game.opponent_login:
-            self.opponent_status.configure(text=f"Соперник: {self.game.opponent_login}")
+        turn_mark = self.game.turn or self.game.symbol or "—"
+        turn_color = (CORAL if turn_mark == "X" else INK if turn_mark == "O"
+                      else color)
+        self.turn_mark.configure(text=turn_mark, text_color=turn_color)
+        self._update_player_cards(bool(recovery))
+        self.opponent_status.configure(text=recovery)
+        if recovery:
+            self.game_status.configure(text="Game paused", text_color=CORAL)
+            self.turn_mark.configure(text="…", text_color=CORAL)
+        if recovery or (self.game.phase == "ACTIVE" and self.game.turn is None):
+            self.turn_status_card.grid()
         else:
-            self.opponent_status.configure(text="")
+            self.turn_status_card.grid_remove()
+        if recovery and self.connection_state in ("manual", "closed"):
+            self.recovery_button.grid()
+        else:
+            self.recovery_button.grid_remove()
+        online = self.client is not None and self.client.connected
         self.ready_button.configure(
+            text="Ready · waiting" if self.game.self_ready else "Ready to play",
             state="normal" if self.game.phase == "WAITING" and not self.game.self_ready
-            and self.pending_action is None and self.client is not None and self.client.connected else "disabled"
+            and self.pending_action is None and online else "disabled"
         )
-        self.leave_button.configure(
-            state="normal" if self.pending_action is None and self.client is not None and self.client.connected else "disabled"
-        )
-        self.game_notice.configure(text=self.notice)
-        self._draw_board()
+        # During a match the player cards show the turn; a dead button would only look broken.
+        if recovery or self.game.phase != "WAITING":
+            self.ready_button.grid_remove()
+        else:
+            self.ready_button.grid()
+        self.leave_button.configure(state="normal" if self.pending_action is None and online else "disabled")
+        my_move = online and self.game.is_my_turn() and self.game.pending_move is None
+        self.canvas.configure(cursor="hand2" if my_move else "")
+        own_loss = self.connection_state in ("connecting", "reconnecting", "manual", "closed")
+        self.game_notice.configure(text="" if recovery and own_loss else self._notice_text())
+        for label in (self.opponent_status, self.game_notice):
+            if label.cget("text"):
+                label.grid()
+            else:
+                label.grid_remove()
+        self.canvas.preview(None)
+        self._schedule_board_redraw()
+
+    def _game_recovery_text(self):
+        if self.game.result or self.game.phase == "FINISHED":
+            return ""
+        if self.connection_state in ("manual", "closed"):
+            return self._notice_text() or "Connection lost. Reconnect to continue."
+        if self.connection_state in ("connecting", "reconnecting"):
+            seconds = (max(0, int(self._recovery_deadline - time.monotonic() + .999))
+                       if self._recovery_deadline is not None else None)
+            return "Restoring the connection automatically…" + (
+                f"\nRetry time: {seconds // 60}:{seconds % 60:02d}" if seconds is not None else "")
+        if self.game.opponent_status == "LONG_LOSS":
+            return "Opponent is offline. Waiting for reconnection."
+        if self.game.phase == "PAUSED" or self.game.opponent_status in ("SHORT_LOSS", "DISCONNECTED"):
+            seconds = self.game.timer_seconds() if self.game.timer_kind == "RECONNECT" else None
+            return "Opponent disconnected. Waiting for reconnection." + (
+                f"\nTime left: {seconds // 60}:{seconds % 60:02d}" if seconds is not None else "")
+        return ""
+
+    def _turn_clock_text(self, text):
+        seconds = self.game.timer_seconds() if self.game.timer_kind == "TURN" else None
+        return text if seconds is None else f"{text} · {seconds // 60}:{seconds % 60:02d}"
+
+    def _update_match_clock(self):
+        if self.page != "game" or self._result_board is not None:
+            return
+        recovery = self._game_recovery_text()
+        snapshot = (self.game.timer_kind, self.game.timer_seconds(), recovery, self.game.turn)
+        if snapshot == self._clock_snapshot:
+            return
+        self._clock_snapshot = snapshot
+        self._update_player_cards(bool(recovery))
+        self.opponent_status.configure(text=recovery)
+
+    def _update_player_cards(self, recovering=False):
+        preview = getattr(self, "_is_preview", False)
+        symbol = "X" if preview else self.game.symbol
+        other = {"X": "O", "O": "X"}.get(symbol)
+        name, opponent = self.settings["name"], self.game.opponent_login
+        names = ("You · " + (name[:9] + "…" if len(name) > 10 else name or "Player X"),
+                 (opponent[:13] + "…" if len(opponent) > 14 else opponent) or
+                 ("Player O" if preview else "Waiting for player"))
+        for index, mark in enumerate((symbol, other)):
+            ready = self.game.self_ready if index == 0 else self.game.opponent_ready
+            active = not recovering and self.game.phase == "ACTIVE" and self.game.turn == mark and mark is not None
+            state = ("Ready" if ready else "Not ready") if self.game.phase == "WAITING" else (
+                    "Paused" if recovering else
+                    (f"{mark}'s turn" if preview else "Your turn" if index == 0 else "Their turn")
+                    if active else "Waiting")
+            if active:
+                state = self._turn_clock_text(state)
+            self.player_cards[index].configure(lifted=active)
+            self.player_names[index].configure(text=names[index])
+            self.player_states[index].configure(text=state, text_color=GREEN_INK if ready and
+                                                 self.game.phase == "WAITING" else INK if active else MUTED)
+            self.player_marks[index].configure(text=mark or "—", text_color=CORAL if mark == "X" else INK)
+
+    def _result_text(self) -> str:
+        result = self.game.result or ""
+        if result.startswith("Победил "):
+            winner = result.removeprefix("Победил ")
+            return "Winner: " + (winner[:15] + "…" if len(winner) > 16 else winner)
+        return {"Ничья": "Draw", "Победа": "You win!"}.get(result, result.replace("Победил ", "Winner: "))
+
+    def _notice_text(self) -> str:
+        return SERVER_MESSAGES.get(self.notice, self.notice)
 
     def _draw_board(self) -> None:
         if self.page != "game" or not self.canvas.winfo_exists():
             return
         canvas = self.canvas
-        canvas.delete("all")
         width, height = max(1, canvas.winfo_width()), max(1, canvas.winfo_height())
         side = min(width, height) - 4
-        left, top = (width - side) / 2, (height - side) / 2
+        if side <= 0:
+            return
+        board = self._result_board if self._result_board is not None else self.game.board
+        result = self.game.result or ""
+        won = bool(result) and result not in ("Ничья", "Game annulled") and not result.startswith("Draw")
+        snapshot = (width, height, tuple(tuple(row) for row in board), tuple(self._images.items()), won)
+        if snapshot == self._board_snapshot and self._piece_size:
+            self._skip_board_animation = False
+            return
+        self._board_snapshot = snapshot
         cell = side / 10
         piece_size = max(1, int(cell * .8))
         if piece_size != self._piece_size:
@@ -329,32 +823,17 @@ class TicTacToeApp(ctk.CTk):
                 symbol: image.subsample(max(1, (max(image.width(), image.height()) + piece_size - 1) // piece_size))
                 for symbol, image in self._images.items()
             }
-        for index in range(11):
-            offset = index * cell
-            canvas.create_line(left + offset, top, left + offset, top + side, fill=LINE, width=1)
-            canvas.create_line(left, top + offset, left + side, top + offset, fill=LINE, width=1)
-        for row, values in enumerate(self.game.board):
-            for column, symbol in enumerate(values):
-                if symbol:
-                    self._draw_piece(column, row, symbol, left, top, cell)
+        canvas.render(board, self._piece_images, animate=not self._skip_board_animation, finished=won)
+        self._skip_board_animation = False
 
-    def _draw_piece(self, column: int, row: int, symbol: str, left: float, top: float, cell: float) -> None:
-        x, y = left + (column + 0.5) * cell, top + (row + 0.5) * cell
-        image = self._piece_images.get(symbol)
-        if image is not None:
-            self.canvas.create_image(x, y, image=image)
-        elif symbol == "X":
-            radius = cell * 0.29
-            self.canvas.create_line(x - radius, y - radius, x + radius, y + radius,
-                                    fill=TEAL, width=max(3, int(cell * 0.09)), capstyle=tk.ROUND)
-            self.canvas.create_line(x + radius, y - radius, x - radius, y + radius,
-                                    fill=TEAL, width=max(3, int(cell * 0.09)), capstyle=tk.ROUND)
+    def _board_hover(self, event: tk.Event) -> None:
+        key = self.canvas.cell_at(event.x, event.y)
+        if key is not None and self.game.can_move(*key) and self.client is not None and self.client.connected:
+            self.canvas.preview(key, self.game.symbol)
         else:
-            radius = cell * 0.3
-            self.canvas.create_oval(x - radius, y - radius, x + radius, y + radius,
-                                    outline=CORAL, width=max(3, int(cell * 0.09)))
+            self.canvas.preview(None)
 
-    def _schedule_board_redraw(self, _event: tk.Event) -> None:
+    def _schedule_board_redraw(self, _event: tk.Event | None = None) -> None:
         if self._canvas_redraw is None:
             self._canvas_redraw = self.after_idle(self._redraw_board)
 
@@ -377,11 +856,16 @@ class TicTacToeApp(ctk.CTk):
 
     def _request_rooms(self) -> None:
         if self.client and self.client.connected:
+            now = time.monotonic()
+            if now < self._next_room_request:
+                return
+            # At most two LIST requests per second, including repeated clicks.
+            self._next_room_request = now + 0.5
             self.notice = ""
             if not self.client.request_rooms():
-                self.notice = "Не удалось отправить запрос. Попробуйте ещё раз."
+                self.notice = "Could not send the request. Please try again."
             if self.page == "rooms":
-                self.room_notice.configure(text=self.notice)
+                self._update_room_notice()
 
     def _join(self, name: str) -> None:
         if self.pending_action or self.client is None or not self.client.connected:
@@ -390,8 +874,8 @@ class TicTacToeApp(ctk.CTk):
         self.pending_join = name
         if not self.client.join_room(name):
             self.pending_action = self.pending_join = None
-            self.notice = "Не удалось отправить запрос на вход."
-        self._render_rooms()
+            self.notice = "Could not send the join request."
+        self._refresh()
 
     def _ready(self) -> None:
         if self.pending_action or self.client is None or not self.client.connected:
@@ -399,7 +883,7 @@ class TicTacToeApp(ctk.CTk):
         self.pending_action = "ready"
         if not self.client.ready():
             self.pending_action = None
-            self.notice = "Не удалось отправить READY."
+            self.notice = "Could not send the ready request."
         self._update_game()
 
     def _leave(self) -> None:
@@ -408,71 +892,112 @@ class TicTacToeApp(ctk.CTk):
         self.pending_action = "leave"
         if not self.client.leave_room(self.current_room):
             self.pending_action = None
-            self.notice = "Не удалось отправить запрос на выход."
+            self.notice = "Could not send the leave request."
         self._update_game()
 
     def _poll_network(self) -> None:
+        self._network_timer = None
+        if self._closing_client is not None and not self._closing_client.running:
+            self._closing_client = None
+            if self._pending_connect is not None:
+                self._pending_connect = None
+                self._connect()
         client = self.client
         if client is not None:
             if client.fatal_error:
                 if self.connection_state != "manual":
                     self.notice = client.fatal_error
-                    client.close()
+                    self._close_client()
                     self._handle_status({"state": "manual"})
-                return self.after(60, self._poll_network)
-            for item in client.drain_events():
-                if client is not self.client:
-                    break
-                if item.kind == "status":
-                    self._handle_status(item.data)
-                elif item.kind == "error":
-                    self.notice = str(item.data.get("message", "Ошибка соединения"))
-                elif item.kind == "frame":
-                    self._handle_frame(item.data["event"])
+            else:
+                items = client.drain_events()
+                if items:
+                    self._processing_events = True
+                    try:
+                        for item in items:
+                            if client is not self.client:
+                                break
+                            if item.kind == "status":
+                                self._handle_status(item.data)
+                            elif item.kind == "error":
+                                self.notice = str(item.data.get("message", "Connection error"))
+                                self._refresh()
+                            elif item.kind == "frame":
+                                self._handle_frame(item.data["event"])
+                    finally:
+                        self._processing_events = False
+                        if self._refresh_pending:
+                            self._refresh()
         if self.winfo_exists():
-            self.after(60, self._poll_network)
+            self._update_match_clock()
+            self._network_timer = self.after(60, self._poll_network)
 
     def _handle_status(self, data: dict[str, object]) -> None:
         state = str(data.get("state", ""))
         if state == "closed" and self.connection_state == "manual":
             return
         self.connection_state = state
+        if state in ("connecting", "reconnecting", "manual", "closed") and self.current_room and not self.game.result:
+            if self._recovery_deadline is None:
+                self._recovery_deadline = time.monotonic() + 60
+            self.game.clear_timer()
+        elif state == "connected":
+            self._recovery_deadline = None
         message = str(data.get("message", ""))
+        reason = str(data.get("reason", ""))
+        if state in ("connecting", "reconnecting", "manual") and self.current_room and not self.game.result:
+            self._resume_room = self.current_room
         if state == "connected":
-            # LOGIN_OK can precede the reconnect STATE/RESTORE/TURN batch.
+            self._next_room_request = 0.0
+            self.notice = ""
+            # GUEST_OK can precede the reconnect STATE/RESTORE/TURN batch.
             self.game.turn = None
             self.game.pending_move = None
-            self._set_connection_text("Подключено", TEAL)
+            self._set_connection_text("Connected as " + self.settings["name"]
+                                      if self.settings["name"] else "Connected to server", MUTED)
             self._request_rooms()
         elif state == "connecting":
-            self._set_connection_text("Подключение…", TEAL)
+            self.notice = ("Previous connection is closing. Retrying automatically…"
+                           if reason == "session_busy" else
+                           "Server unavailable. Retrying automatically… Cancel to check Server settings."
+                           if reason == "server_unavailable" else "Connecting… Please wait, or press Cancel.")
+            self._set_connection_text("Connecting to server…", MUTED)
         elif state == "reconnecting":
+            self.notice = ""
             self.pending_action = self.pending_join = None
             self.game.turn = None
             self.game.pending_move = None
-            self._set_connection_text("Восстановление связи…", CORAL)
+            self._set_connection_text("Reconnecting automatically… Please wait.", MUTED)
         elif state == "manual":
             self.game.turn = None
             self.game.pending_move = None
-            self._set_connection_text("Нет соединения · можно подключиться снова", CORAL)
-            if message:
-                self.notice = message
+            if reason in ("server_unavailable", "session_busy") and self._resume_room:
+                reason = "recovery_expired"
+            self.notice = CONNECTION_MESSAGES.get(reason, message or self.notice)
+            self._set_connection_text({
+                "server_unavailable": "Server unavailable · Reconnect",
+                "recovery_expired": "Recovery timed out · Reconnect",
+                "session_busy": "Previous connection busy · Reconnect",
+                "protocol_error": "Check server version · Reconnect",
+            }.get(reason, "Use Reconnect to try again"), CORAL)
         elif state == "auth_error":
-            self.notice = self.notice or "Проверьте логин и пароль."
-            self._set_connection_text("Ошибка входа", CORAL)
-            if self.client:
-                self.client.close()
+            if reason:
+                self.notice = reason
+            self.notice = self.notice or "Could not join. Check your name and server settings."
+            self._set_connection_text("Could not join server", CORAL)
+            self._close_client()
             self.client = None
             self.game = GameState()
+            self.current_room = self._resume_room = None
+            self.pending_action = self.pending_join = None
             self._show_login()
+            if self.notice == "NAME_IN_USE":
+                self.form_entries["name"].configure(state="normal")
+                self.form_entries["name"].focus_set()
+                self.form_entries["name"].select_range(0, "end")
         elif state == "closed":
-            self._set_connection_text("Отключено", MUTED)
-        self._header_actions()
-        if self.page == "game":
-            self._update_game()
-        elif self.page == "rooms" and hasattr(self, "room_notice"):
-            self._render_rooms()
-            self.room_notice.configure(text=self.notice)
+            self._set_connection_text("Disconnected", MUTED)
+        self._refresh()
 
     def _handle_frame(self, event: object) -> None:
         kind = event.kind
@@ -480,12 +1005,13 @@ class TicTacToeApp(ctk.CTk):
         try:
             if kind == "room_list":
                 self.rooms = tuple(data["rooms"])
-                self._render_rooms()
-                self._update_game()
+                self._refresh()
                 return
             if kind == "ack":
-                self.game.apply(event)
                 message = str(data.get("message", ""))
+                if data.get("success") and message == "PONG":
+                    return
+                self.game.apply(event)
                 if not data.get("success"):
                     self.notice = message
                     self.pending_action = None
@@ -508,74 +1034,166 @@ class TicTacToeApp(ctk.CTk):
                 elif message == "READY_OK":
                     self.pending_action = None
                     self.notice = ""
-                if self.page == "game":
-                    self._update_game()
-                elif self.page == "rooms":
-                    self._render_rooms()
-                    self.room_notice.configure(text=self.notice)
+                self._refresh()
                 return
-            if kind in ("state", "start", "restore", "turn", "update", "end"):
+            if kind in ("state", "start", "restore", "turn", "update", "end", "timer"):
                 self.game.apply(event)
+                if kind in ("start", "restore"):
+                    self._skip_board_animation = True
                 if kind == "state":
                     room_id = int(data["room_id"])
                     if room_id != -1:
+                        self._resume_room = None
                         self.current_room = str(data["room_name"])
                         if self.pending_join is None:
                             self._show_game()
                     elif self.pending_action != "leave":
+                        lost_session = self._resume_room is not None and not self.game.result
                         self.current_room = None
+                        self._resume_room = None
                         self.pending_action = self.pending_join = None
-                        self.notice = self.game.result or ""
-                        self._show_rooms()
+                        self.notice = (SESSION_LOST_NOTICE if lost_session else self._result_text() or self.notice)
+                        if self._result_board is None:
+                            if self.page != "menu":
+                                self._show_rooms()
+                        elif self._result_remaining == 0:
+                            self._finish_result_view()
                 elif kind in ("start", "restore"):
+                    self._cancel_result_view()
                     self._show_game()
-                if self.page == "game":
+                elif kind == "end" and self.page == "game":
                     self._update_game()
+                    self._draw_board()
+                    winner = str(data["symbol"]) if data["result"] == "WIN" else None
+                    self._begin_result_view(winner, cancelled=data["result"] == "CANCEL",
+                                            inactive=str(data.get("symbol", "")))
+                self._refresh()
         except (ValueError, KeyError, AttributeError) as exc:
-            self.notice = f"Не удалось обновить состояние игры: {exc}"
-            if self.client:
-                self.client.close()
+            self.notice = f"Invalid server game state: {exc}. Connection closed."
+            logger.warning("protocol_disconnect kind=%s reason=%s", kind, exc)
+            self._close_client()
+            # Stop this already-drained batch as well as the socket worker.
+            self.client = None
             self._handle_status({"state": "manual"})
-            if self.page == "game":
-                self._update_game()
 
     def _reconnect(self) -> None:
-        if self.client is not None:
-            self.client.close()
-        self.client = None
+        self._recovery_deadline = None
         self.pending_action = self.pending_join = None
-        self._show_login()
-        self._connect(False)
+        if self.page == "game":
+            for key, variable in self.form_vars.items():
+                variable.set(self.settings[key])
+        else:
+            self._show_login()
+        self._connect()
+
+    def _begin_result_view(self, winner, *, local=False, cancelled=False, inactive=""):
+        if self._result_board is not None:
+            return
+        self._result_board = tuple(tuple(row) for row in self.game.board)
+        self.canvas.configure(cursor="")
+        self._result_remaining = 5
+        title = ("Game annulled" if cancelled else "Draw" if winner is None else "You win!"
+                 if not local and winner == self.game.symbol else f"{winner} wins!")
+        self.result_mark.configure(text="—" if cancelled else winner or "=", text_color=CORAL if winner == "X" else INK)
+        self.result_title.configure(text=title)
+        detail = ("No winner this round." if winner is None else
+                  "Five in a row." if winning_segment(self._result_board) else "Round complete.")
+        if cancelled:
+            detail = (f"Player {inactive} was inactive for 60 seconds. No winner this round."
+                      if self.game.result_reason == "INACTIVE" else
+                      "Both players disconnected. The reconnection time expired.")
+        elif self.game.result_reason == "DISCONNECTED":
+            detail = "The opponent did not reconnect within 60 seconds." if winner == self.game.symbol else (
+                "You did not reconnect within 60 seconds.")
+        self.result_detail.configure(text=detail)
+        self.result_back_button.configure(state="normal")
+        for control in self._game_controls:
+            control.grid_remove()
+        self.result_card.grid(row=0, column=0, sticky="ew", padx=12, pady=12)
+        self.result_countdown.configure(text="Returning to rooms in 5…")
+        self.result_back_button.focus_set()
+        self._result_timer = self.after(1000, self._tick_result_view)
+
+    def _tick_result_view(self):
+        self._result_timer = None
+        if self._closing or self._result_board is None or self.page != "game":
+            return
+        self._result_remaining -= 1
+        if self._result_remaining <= 0:
+            self._finish_result_view()
+        else:
+            self.result_countdown.configure(text=f"Returning to rooms in {self._result_remaining}…")
+            self._result_timer = self.after(1000, self._tick_result_view)
+
+    def _cancel_result_view(self):
+        if self._result_timer is not None:
+            self.after_cancel(self._result_timer)
+            self._result_timer = None
+        self._result_board = None
+        self._result_remaining = 0
+        self._clock_snapshot = None
+        self.result_card.grid_remove()
+        for control in self._game_controls:
+            control.grid()
+
+    def _finish_result_view(self):
+        if self._result_board is None:
+            return
+        if self._result_timer is not None:
+            self.after_cancel(self._result_timer)
+            self._result_timer = None
+        self._result_remaining = 0
+        if self.game.room_id != -1:
+            self.result_countdown.configure(text="Waiting for server…")
+            self.result_back_button.configure(state="disabled")
+            return
+        self.notice = ""
+        self._show_rooms()
+        self._request_rooms()
 
     def _disconnect(self) -> None:
-        if self.client:
-            self.client.close()
+        self._close_client()
         self.client = None
+        self._pending_connect = None
         self.game = GameState()
         self.rooms = ()
         self.current_room = None
+        self._resume_room = None
+        self._recovery_deadline = None
         self.pending_action = self.pending_join = None
         self.connection_state = "disconnected"
         self.notice = ""
-        self._set_connection_text("Отключено", MUTED)
+        self._set_connection_text("Disconnected", MUTED)
         self._show_login()
 
-    def _change_account(self) -> None:
+    def _change_name(self) -> None:
+        self.settings["name"] = ""
         self._disconnect()
-        self.credentials["login"] = ""
-        self.credentials["password"] = ""
-        self.credentials["display_name"] = ""
-        self._show_login()
 
     def _close(self) -> None:
-        if self.client:
-            self.client.close()
+        self._closing = True
+        self._cancel_result_view()
+        self._pending_connect = None
+        self._close_client()
+        if self._closing_client:
+            self._closing_client.close()
+        self.canvas.pause()
+        for callback in (self._network_timer, self._canvas_redraw, self._layout_timer):
+            if callback is not None:
+                self.after_cancel(callback)
         self.destroy()
+        ctk.set_widget_scaling(1.0)
 
 
 def main() -> None:
-    app = TicTacToeApp()
-    app.mainloop()
+    configure_logging()
+    logger.info("application_started")
+    try:
+        app = TicTacToeApp()
+        app.mainloop()
+    finally:
+        logger.info("application_stopped")
+        close_logging()
 
 
 if __name__ == "__main__":

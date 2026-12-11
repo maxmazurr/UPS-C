@@ -1,17 +1,20 @@
-"""Run a real Tk window against the C++ server. Optional Windows screenshot path."""
+"""Run a real Tk window against the C server. Optional Windows screenshot path."""
 import pathlib
 import socket
 import subprocess
 import sys
 import time
 import tkinter as tk
+import tempfile
 
 from integration import Peer, test_server
 from client.app import TicTacToeApp
 
 
 def exercise_gui(port, screenshot=None):
-    app = TicTacToeApp()
+    directory = tempfile.TemporaryDirectory()
+    session_path = pathlib.Path(directory.name) / 'session.json'
+    app = TicTacToeApp(session_path)
     errors = []
     app.report_callback_exception = lambda *args: errors.append(args)
     peer = Peer(port)
@@ -36,17 +39,20 @@ def exercise_gui(port, screenshot=None):
 
     try:
         wait(lambda: app.winfo_viewable())
-        for name, value in {"host":"127.0.0.1", "port":str(port), "login":"gui_a",
-                            "password":"test-only", "display_name":"GUI Player"}.items():
+        assert app.page == "menu" and app.menu_play_button.cget("text") == "Play"
+        assert app.client is None
+        app.menu_play_button.invoke()
+        wait(lambda: app.page == "login")
+        for name, value in {"host":"127.0.0.1", "port":str(port), "name":"gui_a"}.items():
             app.form_vars[name].set(value)
-        app.register_button.invoke()
+        app.join_server_button.invoke()
         wait(lambda: app.page == "rooms" and len(app.rooms) == 5)
+        assert app.connection_badge.cget("text") == "Online"
         app._join("Lobby1")
         wait(lambda: app.page == "game")
         app.ready_button.invoke()
         wait(lambda: app.game.self_ready)
-        peer.request(0, "gui_b;test-only;Opponent", "REGISTER_OK")
-        peer.request(1, "gui_b;test-only", "LOGIN_OK")
+        peer.request(7, "gui_b;" + "b" * 64, "GUEST_OK")
         peer.request(3, "Lobby1", "JOIN_OK")
         peer.request(5, "READY", "READY_OK")
         wait(lambda: app.game.can_move(9, 9))
@@ -67,8 +73,21 @@ def exercise_gui(port, screenshot=None):
         with old_client._lock:
             old_client._socket.shutdown(socket.SHUT_RDWR)
         wait(lambda: app.connection_state == "reconnecting")
+        assert app.connection_badge.cget("text") == "Reconnecting"
         wait(lambda: app.connection_state == "connected" and app.game.turn == "O")
+        assert app.connection_badge.cget("text") == "Online"
         assert app.game.board[9][9] == "X"
+        # Restart the entire GUI: read the saved identity and restore without a password.
+        for callback in app.tk.call('after', 'info'):
+            app.after_cancel(callback)
+        app._close()
+        app = TicTacToeApp(session_path)
+        app.report_callback_exception = lambda *args: errors.append(args)
+        app.menu_play_button.invoke()
+        assert app.form_vars['name'].get() == 'gui_a'
+        app.join_server_button.invoke()
+        wait(lambda: app.page == 'game' and app.game.turn == 'O')
+        assert app.game.board[9][9] == 'X'
         for column in (9, 8, 7, 6):
             peer.request(5, f"MOVE;8;{column}", "MOVE_OK")
             wait(lambda: app.game.can_move(9, column - 1))
@@ -89,24 +108,30 @@ def exercise_gui(port, screenshot=None):
             click(9, column - 1)
             if column != 6:
                 wait(lambda: app.game.turn == "O")
+        wait(lambda: app._result_board is not None)
+        assert app.page == "game" and app.canvas.find_withtag("winning-line")
+        assert app.result_title.cget("text") == "You win!"
         wait(lambda: app.page == "rooms" and bool(app.game.result))
-        assert app.game.result in app.room_notice.cget("text")
+        assert app._result_board is None and app.canvas.animation_timer is None
+        assert app.room_notice.cget("text") == "", "Result belongs on its card, not a stale room notice"
         app._join("Lobby2")
         wait(lambda: app.page == "game")
         app.leave_button.invoke()
         wait(lambda: app.page == "rooms")
-        app._change_account()
-        assert app.page == "login" and not app.form_vars["password"].get()
-        app.form_vars["login"].set("missing_account")
-        app.form_vars["password"].set("test-only")
-        app.login_button.invoke()
+        app._change_name()
+        assert app.connection_badge.cget("text") == "Offline"
+        assert app.page == "login" and not app.form_vars["name"].get()
+        app.form_vars["name"].set("gui_b")
+        app.join_server_button.invoke()
         wait(lambda: app.connection_state == "auth_error")
-        assert app.page == "login" and "USER_NOT_FOUND" in app.notice
-        assert app.login_button.cget("state") == "normal"
-        print("PASS: GUI registration, rooms, ready, clicks, recovery, result, rejoin, leave, logout")
+        assert app.connection_badge.cget("text") == "Offline"
+        assert app.page == "login" and "NAME_IN_USE" in app.notice
+        assert app.join_server_button.cget("state") == "normal"
+        print("PASS: guest entry, rooms, ready, clicks, automatic/cold recovery, result, rejoin, leave, name conflict")
     finally:
         peer.close()
         app._close()
+        directory.cleanup()
 
 
 if __name__ == "__main__":
