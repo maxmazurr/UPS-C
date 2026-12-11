@@ -13,6 +13,11 @@
 /* Usage: TicTacToeServer [config-file]. Without an argument the server reads
  * config.txt from the current directory. */
 int main(int argc, char **argv) {
+    if (argc > 2) {
+        fprintf(stderr, "Usage: %s [config-file]\n",
+                argc > 0 && argv[0] ? argv[0] : "TicTacToeServer");
+        return 1;
+    }
     const char *config_path = argc > 1 ? argv[1] : "config.txt";
     int result = 1, listener = -1;
     char message[256];
@@ -44,7 +49,8 @@ int main(int argc, char **argv) {
     if (listener < 0) { logger_error("Cannot create listener"); goto done; }
     int option = 1;
     if (setsockopt(listener, SOL_SOCKET, SO_REUSEADDR, &option, sizeof(option)) < 0 ||
-        bind(listener, (struct sockaddr *)&address, sizeof(address)) < 0 || listen(listener, 10) < 0) {
+        bind(listener, (struct sockaddr *)&address, sizeof(address)) < 0 ||
+        listen(listener, SOMAXCONN) < 0) {
         snprintf(message, sizeof(message), "Cannot listen on %s:%d: %s",
                  config.ip, config.port, strerror(errno));
         logger_error(message);

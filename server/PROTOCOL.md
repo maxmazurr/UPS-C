@@ -236,7 +236,8 @@ The client's retry/manual-reconnect policy is separate from server retention.
 Network/game state stays in the single poll loop. Before opening the listener,
 the server starts one isolated log writer. The event loop writes sanitized,
 length-limited records to a bounded nonblocking pipe; the writer handles
-`server.log`, stdout and stderr. A full pipe drops new records. A blocked sink
+`server.log` (rotating to `server.log.1` at 2 MiB for regular files), stdout
+and stderr. A full pipe drops new records. A blocked sink
 therefore cannot stall clients or cause unbounded memory growth, but logs are
 best effort during overload or output failures. Shutdown gives the writer a
 short drain interval, then terminates it if necessary. The writer leaves the

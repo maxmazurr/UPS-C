@@ -78,8 +78,17 @@ def occupied_port_is_explained():
         assert f"127.0.0.1:{port}" in output and "Address already in use" in output, output
 
 
+def extra_arguments_print_usage():
+    with tempfile.TemporaryDirectory(prefix="ttt-startup-") as temp:
+        code, output = run_to_exit(["one.conf", "two.conf"], temp)
+        assert code == 1, code
+        assert "Usage:" in output and "[config-file]" in output, output
+        assert not (pathlib.Path(temp) / "server.log").exists(), "usage error must not create server.log"
+
+
 if __name__ == "__main__":
     for test in (config_path_argument_and_lifecycle_records, missing_config_names_the_file,
-                 invalid_config_states_the_limits, occupied_port_is_explained):
+                 invalid_config_states_the_limits, occupied_port_is_explained,
+                 extra_arguments_print_usage):
         test()
         print("PASS", test.__name__, flush=True)

@@ -6,8 +6,10 @@
 #include <limits.h>
 #include <signal.h>
 #include <stdbool.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <sys/prctl.h>
+#include <sys/stat.h>
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <time.h>
@@ -16,7 +18,8 @@
 enum {
     MESSAGE_BYTES = 512,
     LINE_BYTES = 8 + 19 + 1 + MESSAGE_BYTES + 1,
-    RECORD_BYTES = 1 + LINE_BYTES
+    RECORD_BYTES = 1 + LINE_BYTES,
+    LOG_MAX_BYTES = 2 * 1024 * 1024
 };
 _Static_assert(RECORD_BYTES <= PIPE_BUF, "logger records must fit atomically in a pipe");
 
@@ -53,6 +56,9 @@ static void logger_child(int read_fd, pid_t expected_parent)
     signal(SIGTERM, SIG_IGN);
     signal(SIGINT, SIG_IGN);
     int file_fd = open("server.log", O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0666);
+    struct stat st;
+    bool regular_file = file_fd >= 0 && fstat(file_fd, &st) == 0 && S_ISREG(st.st_mode);
+    uint64_t file_bytes = regular_file && st.st_size > 0 ? (uint64_t)st.st_size : 0;
     char input[PIPE_BUF];
     char line[LINE_BYTES];
     size_t line_size = 0;
@@ -88,7 +94,17 @@ static void logger_child(int read_fd, pid_t expected_parent)
             if (value == '\n') {
                 if (!discarding && line_size > 0) {
                     if (file_fd >= 0) {
-                        (void)write_all(file_fd, line, line_size);
+                        if (regular_file && file_bytes > 0 &&
+                            file_bytes + (uint64_t)line_size > (uint64_t)LOG_MAX_BYTES) {
+                            close(file_fd);
+                            (void)rename("server.log", "server.log.1");
+                            file_fd = open("server.log", O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0666);
+                            regular_file = file_fd >= 0 && fstat(file_fd, &st) == 0 && S_ISREG(st.st_mode);
+                            file_bytes = 0;
+                        }
+                        if (file_fd >= 0 && write_all(file_fd, line, line_size)) {
+                            file_bytes += (uint64_t)line_size;
+                        }
                     }
                     (void)write_all(to_stderr ? STDERR_FILENO : STDOUT_FILENO,
                                     line, line_size);
@@ -178,13 +194,11 @@ void logger_shutdown(void)
     if (writer_pid <= 0) {
         return;
     }
-    /* At most 450 ms of polling, even if the child is stuck in a sink. */
+    /* At most 350 ms of polling; the writer ignores SIGTERM to drain EOF
+     * cleanly, so SIGKILL terminates a sink stuck in blocking I/O. */
     if (!wait_for_writer(writer_pid, 25)) {
-        (void)kill(writer_pid, SIGTERM);
-        if (!wait_for_writer(writer_pid, 10)) {
-            (void)kill(writer_pid, SIGKILL);
-            (void)wait_for_writer(writer_pid, 10);
-        }
+        (void)kill(writer_pid, SIGKILL);
+        (void)wait_for_writer(writer_pid, 10);
     }
     writer_pid = -1;
 }

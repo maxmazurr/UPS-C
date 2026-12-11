@@ -211,9 +211,29 @@ def player_and_game_events():
         assert "test-only" not in log, "password was logged"
 
 
+def log_rotates_at_size_limit():
+    with tempfile.TemporaryDirectory(prefix="ttt-logger-rotate-") as temp:
+        root = pathlib.Path(temp)
+        log_path = root / "server.log"
+        backup_path = root / "server.log.1"
+        # Seed a regular file right below the 2 MiB limit so startup rotates it.
+        log_path.write_bytes(b"X" * (2 * 1024 * 1024 - 8))
+        with running_server(root, stdout=subprocess.DEVNULL) as (process, peer):
+            peer.request("06", "PING", "1;PONG")
+            process.terminate()
+            process.wait(timeout=3)
+            assert process.returncode == 0, process.returncode
+        assert backup_path.exists(), "server.log was not rotated to server.log.1"
+        assert backup_path.stat().st_size == 2 * 1024 * 1024 - 8
+        rotated = log_path.read_text()
+        assert "Server started on 127.0.0.1:" in rotated, rotated
+        assert rotated.rstrip().endswith("Server stopped"), rotated
+
+
 if __name__ == "__main__":
     for check in (undrained_console, blocked_log_file, parent_kill_removes_writer,
                   dead_writer_does_not_kill_server, terminal_interrupt_keeps_final_records,
-                  stop_by_name_keeps_final_records, player_and_game_events):
+                  stop_by_name_keeps_final_records, player_and_game_events,
+                  log_rotates_at_size_limit):
         check()
         print("PASS", check.__name__, flush=True)
