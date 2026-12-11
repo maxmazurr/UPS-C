@@ -15,8 +15,9 @@ class PlayerCardChecks(unittest.TestCase):
     def setUp(self):
         self.directory = tempfile.TemporaryDirectory()
         self.app = TicTacToeApp(pathlib.Path(self.directory.name) / 'session.json')
-        self.app.after_cancel(self.app._network_timer)
-        self.app._network_timer = None
+        if self.app._network_timer is not None:
+            self.app.after_cancel(self.app._network_timer)
+            self.app._network_timer = None
         self.app.client = Mock(connected=True, running=False)
         self.app.connection_state = 'connected'
         self.app.settings['name'] = 'Alice'

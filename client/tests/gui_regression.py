@@ -141,7 +141,9 @@ class GuiTests(unittest.TestCase):
         app.client = ConnectedClient()
         app._handle_frame(self.room_state())
         app.update()
-        app.after_cancel(app._network_timer)
+        if app._network_timer is not None:
+            app.after_cancel(app._network_timer)
+            app._network_timer = None
         pong = NetworkEvent("frame", {"event": ServerEvent("ack", 6,
                             {"success": True, "message": "PONG"})})
         ready = NetworkEvent("frame", {"event": self.room_state(True)})
@@ -149,15 +151,23 @@ class GuiTests(unittest.TestCase):
                 patch.object(app, "_update_game", wraps=app._update_game) as render:
             app._poll_network()
             self.assertEqual(render.call_count, 0)
-            app.after_cancel(app._network_timer)
+            if app._network_timer is not None:
+                app.after_cancel(app._network_timer)
+                app._network_timer = None
             drain.return_value = [pong, ready, pong]
             app._poll_network()
             self.assertEqual(render.call_count, 1)
             self.assertTrue(app.game.opponent_ready)
-            app.after_cancel(app._network_timer)
+            if app._network_timer is not None:
+                app.after_cancel(app._network_timer)
+                app._network_timer = None
             drain.return_value = [NetworkEvent("error", {"message": "test network error"})]
             app._poll_network()
             self.assertEqual(app.game_notice.cget("text"), "test network error")
+
+    def test_offline_app_does_not_schedule_idle_network_poll(self):
+        self.assertIsNone(self.app.client)
+        self.assertIsNone(self.app._network_timer, "Offline screens must not wake every 60 ms")
 
     def test_short_and_long_loss_have_different_visible_states(self):
         app = self.app

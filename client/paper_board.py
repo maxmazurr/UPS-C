@@ -1,6 +1,7 @@
 """Cached generated notebook paper and event-driven pencil strokes."""
 from __future__ import annotations
 
+from functools import lru_cache
 import math
 import random
 import time
@@ -13,11 +14,16 @@ from .paper_ui import GRID, PAPER, RED_INK, assets_for
 GRAPHITE = "#304F6B"
 MOTION_MODES = ("On move", "Always", "Off")
 DRAW_FRAME_MS = 16  # only while a stroke or winning line is drawn; idle boiling stays at 200 ms
+# Prime variant count keeps every 3x3 neighborhood visually distinct while capping cached Tk images.
+MARK_VARIANTS = 11
 LAST_MOVE_WASH = {"X": "#F4E2DE", "O": "#E1E9F0"}
 # Ink body, the softer dust around it and the darker pressure line in its middle.
 INKS = {"X": (RED_INK, "#D9A9A2", "#7A2A24"), "O": (GRAPHITE, "#A9B6C0", "#1C344A"),
         "win": ("#171717", "#8F8E8A", "#000000")}
-_GRAIN = {}
+_GRAIN_TILE: Image.Image | None = None
+_GRAIN_LUT = [140 + v * 115 // 255 for v in range(256)]
+_DUST_LUT = [v * 45 // 100 for v in range(256)]
+_CORE_LUT = [v * 55 // 100 for v in range(256)]
 
 
 def _ease(progress):
@@ -26,6 +32,7 @@ def _ease(progress):
     return progress * progress * (3 - 2 * progress)
 
 
+@lru_cache(maxsize=256)
 def mark_strokes(symbol, seed, pose=0):
     """Pen paths of one hand-drawn mark in cell units around 0, as (x, y, pressure).
 
@@ -70,18 +77,21 @@ def mark_strokes(symbol, seed, pose=0):
             path.append((math.cos(a) * rx * radius, math.sin(a) * ry * radius, pressure))
         paths.append(path)
     cos, sin = math.cos(angle), math.sin(angle)
-    return [[(x * cos - y * sin + y * tilt, x * sin + y * cos, p) for x, y, p in path] for path in paths]
+    return tuple(tuple((x * cos - y * sin + y * tilt, x * sin + y * cos, p) for x, y, p in path) for path in paths)
 
 
 def _graphite_grain(width, height):
-    grain = _GRAIN.get((width, height))
-    if grain is None:
-        noise = Image.frombytes("L", (width, height), random.Random(5).randbytes(width * height))
-        grain = _GRAIN[width, height] = noise.filter(ImageFilter.BoxBlur(.8)).point(
-            lambda value: 140 + value * 115 // 255)
-        if len(_GRAIN) > 24:  # cell sizes plus a few winning-line boxes
-            _GRAIN.pop(next(iter(_GRAIN)))
-    return grain
+    global _GRAIN_TILE
+    if _GRAIN_TILE is None:
+        noise = Image.frombytes("L", (128, 128), random.Random(5).randbytes(128 * 128))
+        _GRAIN_TILE = noise.filter(ImageFilter.BoxBlur(.8)).point(_GRAIN_LUT)
+    if width <= 128 and height <= 128:
+        return _GRAIN_TILE.crop((0, 0, width, height))
+    tiled = Image.new("L", (width, height))
+    for y in range(0, height, 128):
+        for x in range(0, width, 128):
+            tiled.paste(_GRAIN_TILE, (x, y))
+    return tiled
 
 
 def ink_image(paths, size, colors, width, progress=1.0, opacity=1.0, supersample=3):
@@ -90,6 +100,8 @@ def ink_image(paths, size, colors, width, progress=1.0, opacity=1.0, supersample
     Tk Canvas lines are aliased on Windows, so marks are drawn here instead.
     paths hold pixel-space (x, y, pressure) points; progress reveals them in order.
     """
+    if progress <= 0 or opacity <= 0:
+        return Image.new("RGBA", size)
     scale = supersample
     mask = Image.new("L", (size[0] * scale, size[1] * scale))
     core = mask.copy()
@@ -121,13 +133,13 @@ def ink_image(paths, size, colors, width, progress=1.0, opacity=1.0, supersample
     mask = ImageChops.multiply(mask.resize(size, Image.Resampling.BOX), grain)
     core = ImageChops.multiply(core.resize(size, Image.Resampling.BOX), grain)
     if opacity < 1:
-        mask = mask.point(lambda value: round(value * opacity))
-        core = core.point(lambda value: round(value * opacity))
+        opacity_lut = [round(v * opacity) for v in range(256)]
+        mask = mask.point(opacity_lut)
+        core = core.point(opacity_lut)
     ink, dust, pressed = colors
     image = Image.new("RGBA", size, dust)
-    image.putalpha(mask.filter(ImageFilter.GaussianBlur(max(.7, width * .3))).point(
-        lambda value: value * 45 // 100))
-    for color, alpha in ((ink, mask), (pressed, core.point(lambda value: value * 55 // 100))):
+    image.putalpha(mask.filter(ImageFilter.GaussianBlur(max(.7, width * .3))).point(_DUST_LUT))
+    for color, alpha in ((ink, mask), (pressed, core.point(_CORE_LUT))):
         layer = Image.new("RGBA", size, color)
         layer.putalpha(alpha)
         image.alpha_composite(layer)
@@ -218,19 +230,21 @@ class PaperBoard(tk.Canvas):
 
     @staticmethod
     def _seed(key, symbol):
-        return key[0] * 103 + key[1] * 17 + (1 if symbol == "X" else 7)
+        variant = (key[0] * 5 + key[1] * 3) % MARK_VARIANTS
+        return variant * 103 + (1 if symbol == "X" else 7)
 
     def _cell_center(self, key):
         left, top, cell = self.geometry()
         return left + (key[1] + .5) * cell, top + (key[0] + .5) * cell
 
     def _mark_photo(self, key, pose=0, progress=1.0, opacity=1.0, symbol=None):
-        # Finished marks are cached per cell and pose; partial drawing frames are not.
+        # Finished marks share the bounded hand-drawn variant pool; partial frames are transient.
         symbol = symbol or self._pieces[key]
-        cache_key = symbol, key, pose, opacity
+        seed = self._seed(key, symbol)
+        cache_key = symbol, seed, pose, opacity
         photo = self._ink.get(cache_key) if progress >= 1 else None
         if photo is None:
-            image = mark_image(symbol, self.geometry()[2], self._seed(key, symbol), pose, progress, opacity)
+            image = mark_image(symbol, self.geometry()[2], seed, pose, progress, opacity)
             photo = ImageTk.PhotoImage(image, master=self)
             if progress >= 1:
                 self._ink[cache_key] = photo

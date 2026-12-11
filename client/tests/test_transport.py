@@ -212,6 +212,52 @@ class TransportTests(unittest.TestCase):
         events = self.response(encode_frame(1, "0;USER_HAS_ALREADY_LOGGED_IN_VIA_ANOTHER_CLIENT") + b"\n")
         self.assertTrue(any(e.kind == "status" and e.data["state"] == "auth_error" for e in events))
 
+    def test_queued_command_wakes_worker_without_select_timeout_delay(self):
+        listener = socket.socket()
+        listener.bind(("127.0.0.1", 0))
+        listener.listen()
+        listener.settimeout(3)
+        received = []
+        ready = threading.Event()
+        errors = []
+
+        def serve():
+            try:
+                with listener.accept()[0] as peer:
+                    peer.settimeout(3)
+                    peer.recv(4096)
+                    peer.sendall(encode_frame(7, "1;GUEST_OK") + b"\n")
+                    ready.wait(2)
+                    data = peer.recv(4096)
+                    received.append((time.monotonic(), data))
+            except Exception as exc:
+                errors.append(exc)
+            finally:
+                listener.close()
+
+        thread = threading.Thread(target=serve)
+        thread.start()
+        client = NetworkClient("127.0.0.1", listener.getsockname()[1])
+        try:
+            self.assertTrue(client.start_guest("Alice", "b" * 64))
+            deadline = time.monotonic() + 3
+            while not client.connected and time.monotonic() < deadline:
+                time.sleep(0.005)
+            self.assertTrue(client.connected)
+            time.sleep(0.05)  # Let worker enter select() sleep
+            ready.set()
+            sent_at = time.monotonic()
+            self.assertTrue(client.move(4, 5))
+            thread.join(2)
+            self.assertFalse(thread.is_alive())
+            self.assertEqual(errors, [])
+            self.assertEqual(len(received), 1)
+            self.assertEqual(received[0][1], encode_frame(5, "MOVE;4;5"))
+            self.assertLess(received[0][0] - sent_at, 0.12, "Command waited on select timeout instead of waking")
+        finally:
+            client.close()
+            thread.join(2)
+
 
 if __name__ == "__main__":
     unittest.main()

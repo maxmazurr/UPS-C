@@ -245,6 +245,18 @@ class PaperBoardChecks(unittest.TestCase):
         self.assertIsNone(app._result_board)
         self.assertIsNone(app.canvas.animation_timer)
 
+    def test_mark_pool_bounds_cached_photos_across_full_board(self):
+        app = self.app
+        for row in range(10):
+            for column in range(10):
+                app.game.board[row][column] = "X" if (row + column) % 2 else "O"
+        app._draw_board()
+        for key in list(app.canvas._pieces):
+            app.canvas._cache_poses(key)
+        # 11 variants x 2 symbols x 4 boil poses = at most 88 cached PhotoImages for 100 marks.
+        self.assertLessEqual(len(app.canvas._ink), 88)
+        self.assertGreater(len(app.canvas._ink), 20)
+
 
 if __name__ == "__main__":
     unittest.main()

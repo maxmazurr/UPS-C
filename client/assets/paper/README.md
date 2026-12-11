@@ -1,9 +1,9 @@
 # Generated notebook paper
 
-Two static images generated with imagegen on 2026-10-11; used by the native Python/Tk client, not remote-loaded at runtime.
+One static image derived from the 2026-10-11 imagegen notebook sheet; used by the native Python/Tk client, not remote-loaded at runtime.
 
-- `texture.png`: 1254 × 1254, smooth nearly white ordinary school notebook paper, restrained fine grain, even overhead light. No text, borders, or ruling.
-- `torn-strip.png`: 2172 × 724, one thin white hand-torn notebook strip on transparent alpha. Retained as the original visual reference; no longer composited onto buttons because its cool shading produced an inner band. Buttons now use `texture.png` with a cached torn silhouette and a neutral edge shadow.
+- `texture.png`: 512 × 512 seamless 64-color palette tile of ordinary school notebook paper, restrained fine grain, even overhead light (~193 KB on disk, 0.75 MB decoded). Tiled at native 1:1 grain for any window size without upscaling. No text, borders, or ruling.
+- The earlier unused `torn-strip.png` reference (1.38 MB) was removed from runtime/release assets because buttons and sheets use `texture.png` with cached torn silhouettes and neutral edge shadows.
 
 The first warm handmade-paper generation was replaced following the user's clarification that this should be normal exercise-book paper. Final original imagegen results: `exec-fc35ebf7-e5db-44e6-b28f-8537cee2d433.png` and `exec-ffc0d4d0-87a3-4de3-9709-16f12c32b376.png` in the session's generated_images directory; originals retained. Prompts specified smooth thin 70 gsm paper, nearly white color, subtle grain, no parchment texture, no text/grid; the strip explicitly requested true transparency and delicate torn edges.
 

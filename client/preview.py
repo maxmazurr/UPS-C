@@ -26,8 +26,9 @@ class PaperPreview(TicTacToeApp):
     def __init__(self, start_page="menu"):
         super().__init__()
         self.title("Tic Tac Toe · drawing demo")
-        self.after_cancel(self._network_timer)
-        self._network_timer = None
+        if self._network_timer is not None:
+            self.after_cancel(self._network_timer)
+            self._network_timer = None
         self._is_preview = True
         self.form_notice.configure(text_color=MUTED)
         self.room_notice.configure(text_color=MUTED)

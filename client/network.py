@@ -44,6 +44,8 @@ class NetworkClient:
         self._lock = threading.Lock()
         self._thread: threading.Thread | None = None
         self._socket: socket.socket | None = None
+        self._wake_r: socket.socket | None = None
+        self._wake_w: socket.socket | None = None
         self._connected = False
         self._fatal_error: str | None = None
         self._login = ""
@@ -131,6 +133,7 @@ class NetworkClient:
         if not self._stop.is_set():
             logger.info("connection_closed player=%r host=%r port=%d", self._login, self.host, self.port)
         self._stop.set()
+        self._wake()
         with self._lock:
             sock = self._socket
             self._connected = False
@@ -146,15 +149,25 @@ class NetworkClient:
         # DNS/connect may still be in progress. The GUI waits asynchronously
         # for running to become false before starting a replacement worker.
 
+    def _wake(self) -> None:
+        with self._lock:
+            wake = self._wake_w
+        if wake is not None:
+            try:
+                wake.send(b"\x01")
+            except OSError:
+                pass
+
     def _send(self, opcode: int, payload: str) -> bool:
         with self._lock:
             if not self._connected or self._stop.is_set():
                 return False
             try:
                 self._commands.put_nowait((opcode, payload))
-                return True
             except queue.Full:
                 return False
+        self._wake()
+        return True
 
     def _post(self, kind: str, **data: object) -> bool:
         if kind in ("status", "error"):
@@ -187,163 +200,203 @@ class NetworkClient:
         ever_authenticated = False
         registration_done = not self._register
         reconnect_deadline: float | None = None
+        wake_r: socket.socket | None = None
+        wake_w: socket.socket | None = None
+        try:
+            wake_r, wake_w = socket.socketpair()
+            wake_r.setblocking(False)
+            wake_w.setblocking(False)
+            with self._lock:
+                self._wake_r, self._wake_w = wake_r, wake_w
+        except OSError:
+            for s in (wake_r, wake_w):
+                if s is not None:
+                    try:
+                        s.close()
+                    except OSError:
+                        pass
+            wake_r = wake_w = None
 
-        while not self._stop.is_set():
-            sock: socket.socket | None = None
-            authenticated_here = False
-            failure_reason = "server_unavailable"
-            try:
-                sock = socket.create_connection((self.host, self.port), timeout=3.0)
-                if self._stop.is_set():
-                    sock.close()
-                    return
-                sock.setblocking(False)
-                self._set_socket(sock)
-                if self._stop.is_set():
-                    return
-                decoder = FrameDecoder()
-                outgoing = bytearray()
-                expected_opcode = 7 if self._guest else 1 if registration_done else 0
-                if self._guest:
-                    outgoing.extend(encode_frame(7, f"{self._login};{self._password}"))
-                elif registration_done:
-                    outgoing.extend(encode_frame(1, f"{self._login};{self._password}"))
-                else:
-                    outgoing.extend(
-                        encode_frame(0, f"{self._login};{self._password};{self._display_name}")
-                    )
-                auth_started = time.monotonic()
-                last_received = auth_started
-                next_ping = auth_started + 5.0
+        try:
+            while not self._stop.is_set():
+                sock: socket.socket | None = None
+                authenticated_here = False
+                failure_reason = "server_unavailable"
+                try:
+                    sock = socket.create_connection((self.host, self.port), timeout=3.0)
+                    if self._stop.is_set():
+                        sock.close()
+                        return
+                    sock.setblocking(False)
+                    self._set_socket(sock)
+                    if self._stop.is_set():
+                        return
+                    decoder = FrameDecoder()
+                    outgoing = bytearray()
+                    expected_opcode = 7 if self._guest else 1 if registration_done else 0
+                    if self._guest:
+                        outgoing.extend(encode_frame(7, f"{self._login};{self._password}"))
+                    elif registration_done:
+                        outgoing.extend(encode_frame(1, f"{self._login};{self._password}"))
+                    else:
+                        outgoing.extend(
+                            encode_frame(0, f"{self._login};{self._password};{self._display_name}")
+                        )
+                    auth_started = time.monotonic()
+                    last_received = auth_started
+                    next_ping = auth_started + 5.0
 
-                while not self._stop.is_set():
-                    now = time.monotonic()
-                    if authenticated_here and now - last_received > 15.0:
-                        raise TimeoutError("server is not responding")
-                    if not authenticated_here and now - auth_started > 20.0:
-                        raise TimeoutError("server did not confirm the connection")
+                    while not self._stop.is_set():
+                        now = time.monotonic()
+                        if authenticated_here and now - last_received > 15.0:
+                            raise TimeoutError("server is not responding")
+                        if not authenticated_here and now - auth_started > 20.0:
+                            raise TimeoutError("server did not confirm the connection")
 
-                    if authenticated_here and now >= next_ping:
-                        outgoing.extend(encode_frame(6, "PING"))
-                        next_ping = now + 5.0
+                        if authenticated_here and now >= next_ping:
+                            outgoing.extend(encode_frame(6, "PING"))
+                            next_ping = now + 5.0
 
-                    if authenticated_here:
-                        while True:
+                        if authenticated_here:
+                            while True:
+                                try:
+                                    opcode, payload = self._commands.get_nowait()
+                                except queue.Empty:
+                                    break
+                                encoded = encode_frame(opcode, payload)
+                                if len(outgoing) + len(encoded) > MAX_BUFFER:
+                                    raise ProtocolError("client output buffer exceeded 64 KiB")
+                                outgoing.extend(encoded)
+
+                        if wake_r is not None:
+                            next_deadline = (min(next_ping, last_received + 15.0) if authenticated_here
+                                             else auth_started + 20.0)
+                            timeout = max(0.0, min(2.0, next_deadline - now))
+                            read_list = [sock, wake_r]
+                        else:
+                            timeout = 0.2
+                            read_list = [sock]
+                        readable, writable, _ = select.select(
+                            read_list, [sock] if outgoing else [], [], timeout
+                        )
+                        if wake_r is not None and wake_r in readable:
                             try:
-                                opcode, payload = self._commands.get_nowait()
-                            except queue.Empty:
-                                break
-                            encoded = encode_frame(opcode, payload)
-                            if len(outgoing) + len(encoded) > MAX_BUFFER:
-                                raise ProtocolError("client output buffer exceeded 64 KiB")
-                            outgoing.extend(encoded)
-
-                    readable, writable, _ = select.select(
-                        [sock], [sock] if outgoing else [], [], 0.2
-                    )
-                    if readable:
-                        try:
-                            chunk = sock.recv(4096)
-                        except BlockingIOError:
-                            chunk = None
-                        if chunk == b"":
-                            raise ConnectionError("connection closed by the server")
-                        for frame in decoder.feed(chunk) if chunk is not None else ():
-                            event = parse_server_frame(frame)
-                            last_received = time.monotonic()
-                            if not authenticated_here:
-                                if frame.opcode != expected_opcode or event.kind != "ack":
-                                    raise ProtocolError("unexpected response before login")
-                                if not event.data["success"]:
-                                    # After a network outage the server can retain the old
-                                    # transport until its idle timeout. Retry only recovery.
-                                    if ((ever_authenticated and expected_opcode == 1
-                                         and event.data["message"] == "USER_HAS_ALREADY_LOGGED_IN_VIA_ANOTHER_CLIENT")
-                                            or (self._guest and event.data["message"] == "SESSION_IN_USE")):
-                                        failure_reason = "session_busy"
-                                        raise ConnectionError("waiting for the previous connection to close")
-                                    self._post("frame", event=event)
-                                    self._post("status", state="auth_error", reason=event.data["message"])
-                                    return
-                                message = str(event.data["message"])
-                                if expected_opcode == 0:
-                                    if message not in ("REGISTER_OK", "REGISTER_SUCCESS"):
+                                while wake_r.recv(1024):
+                                    pass
+                            except (BlockingIOError, OSError):
+                                pass
+                        if sock in readable:
+                            try:
+                                chunk = sock.recv(4096)
+                            except BlockingIOError:
+                                chunk = None
+                            if chunk == b"":
+                                raise ConnectionError("connection closed by the server")
+                            for frame in decoder.feed(chunk) if chunk is not None else ():
+                                event = parse_server_frame(frame)
+                                last_received = time.monotonic()
+                                if not authenticated_here:
+                                    if frame.opcode != expected_opcode or event.kind != "ack":
+                                        raise ProtocolError("unexpected response before login")
+                                    if not event.data["success"]:
+                                        # After a network outage the server can retain the old
+                                        # transport until its idle timeout. Retry only recovery.
+                                        if ((ever_authenticated and expected_opcode == 1
+                                             and event.data["message"] == "USER_HAS_ALREADY_LOGGED_IN_VIA_ANOTHER_CLIENT")
+                                                or (self._guest and event.data["message"] == "SESSION_IN_USE")):
+                                            failure_reason = "session_busy"
+                                            raise ConnectionError("waiting for the previous connection to close")
+                                        self._post("frame", event=event)
+                                        self._post("status", state="auth_error", reason=event.data["message"])
+                                        return
+                                    message = str(event.data["message"])
+                                    if expected_opcode == 0:
+                                        if message not in ("REGISTER_OK", "REGISTER_SUCCESS"):
+                                            self._post("frame", event=event)
+                                            self._post("status", state="auth_error", reason=message)
+                                            return
+                                        registration_done = True
+                                        self._post("frame", event=event)
+                                        expected_opcode = 1
+                                        login_frame = encode_frame(1, f"{self._login};{self._password}")
+                                        if len(outgoing) + len(login_frame) > MAX_BUFFER:
+                                            raise ProtocolError("client output buffer exceeded 64 KiB")
+                                        outgoing.extend(login_frame)
+                                        continue
+                                    expected = ("GUEST_OK",) if self._guest else ("LOGIN_OK", "LOGIN_RECONNECT_OK")
+                                    if message not in expected:
                                         self._post("frame", event=event)
                                         self._post("status", state="auth_error", reason=message)
                                         return
-                                    registration_done = True
-                                    self._post("frame", event=event)
-                                    expected_opcode = 1
-                                    login_frame = encode_frame(1, f"{self._login};{self._password}")
-                                    if len(outgoing) + len(login_frame) > MAX_BUFFER:
-                                        raise ProtocolError("client output buffer exceeded 64 KiB")
-                                    outgoing.extend(login_frame)
-                                    continue
-                                expected = ("GUEST_OK",) if self._guest else ("LOGIN_OK", "LOGIN_RECONNECT_OK")
-                                if message not in expected:
-                                    self._post("frame", event=event)
-                                    self._post("status", state="auth_error", reason=message)
-                                    return
-                                authenticated_here = True
-                                self._set_connected(True)
-                                self._post(
-                                    "status",
-                                    state="connected",
-                                    restored=ever_authenticated,
-                                )
-                                ever_authenticated = True
-                                reconnect_deadline = None
-                            self._post("frame", event=event)
-                    if writable:
-                        try:
-                            sent = sock.send(outgoing)
-                        except BlockingIOError:
-                            sent = None
-                        if sent == 0:
-                            raise ConnectionError("could not send data")
-                        if sent is not None:
-                            del outgoing[:sent]
+                                    authenticated_here = True
+                                    self._set_connected(True)
+                                    self._post(
+                                        "status",
+                                        state="connected",
+                                        restored=ever_authenticated,
+                                    )
+                                    ever_authenticated = True
+                                    reconnect_deadline = None
+                                self._post("frame", event=event)
+                        if writable:
+                            try:
+                                sent = sock.send(outgoing)
+                            except BlockingIOError:
+                                sent = None
+                            if sent == 0:
+                                raise ConnectionError("could not send data")
+                            if sent is not None:
+                                del outgoing[:sent]
 
-                if self._stop.is_set():
-                    break
-                if not authenticated_here:
-                    raise ConnectionError("sign-in did not complete")
+                    if self._stop.is_set():
+                        break
+                    if not authenticated_here:
+                        raise ConnectionError("sign-in did not complete")
 
-            except ProtocolError as exc:
-                self._set_connected(False)
-                self._post("error", message=f"Invalid server response: {exc}")
-                self._post("status", state="manual", reason="protocol_error")
-                return
-            except (OSError, TimeoutError, ConnectionError, ValueError) as exc:
-                self._set_connected(False)
-                if self._stop.is_set():
-                    break
-                now = time.monotonic()
-                self._discard_commands()
-                if ever_authenticated:
-                    if reconnect_deadline is None:
-                        reconnect_deadline = now + 60.0
-                    if now >= reconnect_deadline:
-                        self._post("status", state="manual", reason="recovery_expired", message=str(exc))
-                        return
-                    self._post(
-                        "status",
-                        state="reconnecting",
-                        seconds=max(0, int(reconnect_deadline - now)),
-                    )
-                elif now - started >= 60.0:
-                    self._post("status", state="manual", reason=failure_reason, message=str(exc))
+                except ProtocolError as exc:
+                    self._set_connected(False)
+                    self._post("error", message=f"Invalid server response: {exc}")
+                    self._post("status", state="manual", reason="protocol_error")
                     return
-                else:
-                    self._post("status", state="connecting", reason=failure_reason, message=str(exc))
-                self._stop.wait(1.0)
-            finally:
-                self._set_connected(False)
-                self._set_socket(None)
-                if sock is not None:
+                except (OSError, TimeoutError, ConnectionError, ValueError) as exc:
+                    self._set_connected(False)
+                    if self._stop.is_set():
+                        break
+                    now = time.monotonic()
+                    self._discard_commands()
+                    if ever_authenticated:
+                        if reconnect_deadline is None:
+                            reconnect_deadline = now + 60.0
+                        if now >= reconnect_deadline:
+                            self._post("status", state="manual", reason="recovery_expired", message=str(exc))
+                            return
+                        self._post(
+                            "status",
+                            state="reconnecting",
+                            seconds=max(0, int(reconnect_deadline - now)),
+                        )
+                    elif now - started >= 60.0:
+                        self._post("status", state="manual", reason=failure_reason, message=str(exc))
+                        return
+                    else:
+                        self._post("status", state="connecting", reason=failure_reason, message=str(exc))
+                    self._stop.wait(1.0)
+                finally:
+                    self._set_connected(False)
+                    self._set_socket(None)
+                    if sock is not None:
+                        try:
+                            sock.close()
+                        except OSError:
+                            pass
+
+            self._post("status", state="closed")
+        finally:
+            with self._lock:
+                self._wake_r = self._wake_w = None
+            for s in (wake_r, wake_w):
+                if s is not None:
                     try:
-                        sock.close()
+                        s.close()
                     except OSError:
                         pass
-
-        self._post("status", state="closed")

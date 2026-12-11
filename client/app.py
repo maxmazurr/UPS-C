@@ -127,11 +127,13 @@ class TicTacToeApp(ctk.CTk):
         self._build_game()
         self._build_menu()
         self._show_menu()
-        self._network_timer = self.after(60, self._poll_network)
+        self._network_timer: str | None = None
+        self._network_delay = 60
         self.protocol("WM_DELETE_WINDOW", self._close)
         self.bind("<F11>", lambda event: self._toggle_fullscreen())
         self.bind("<Escape>", self._exit_fullscreen)
         self.bind("<Configure>", self._schedule_layout, add="+")
+        self.bind("<Map>", self._on_window_map, add="+")
 
     def _build_header(self) -> None:
         header = PaperPanel(self, ruled=True)
@@ -390,10 +392,31 @@ class TicTacToeApp(ctk.CTk):
         elif self.page == "game":
             self._update_game()
 
+    def _needs_network_poll(self) -> bool:
+        return bool(
+            self.client is not None
+            or self._closing_client is not None
+            or self._pending_connect is not None
+            or self._recovery_deadline is not None
+            or (self.page == "game" and self._result_board is None and self.game.timer_deadline is not None)
+        )
+
+    def _ensure_network_poll(self) -> None:
+        if not self._closing and self._network_timer is None and self._needs_network_poll():
+            self._network_delay = 60 if self.winfo_viewable() else 250
+            self._network_timer = self.after(self._network_delay, self._poll_network)
+
+    def _on_window_map(self, event) -> None:
+        if event.widget is self and not self._closing and self._network_timer is not None and self._network_delay > 60:
+            self.after_cancel(self._network_timer)
+            self._network_timer = None
+            self._ensure_network_poll()
+
     def _close_client(self) -> None:
         if self.client is not None:
             self.client.close()
             self._closing_client = self.client
+            self._ensure_network_poll()
 
     def _read_form(self) -> bool:
         for key, variable in self.form_vars.items():
@@ -423,6 +446,7 @@ class TicTacToeApp(ctk.CTk):
             self.connection_state = "connecting"
             self.notice = "Closing the previous connection…"
             self._set_connection_text(self.notice, MUTED)
+            self._ensure_network_poll()
             self._refresh()
             return
         self.notice = ""
@@ -439,6 +463,7 @@ class TicTacToeApp(ctk.CTk):
         self.connection_state = "connecting"
         self.pending_action = None
         self._set_connection_text("Connecting to server…", MUTED)
+        self._ensure_network_poll()
         self._refresh()
 
     def _build_rooms(self) -> None:
@@ -758,6 +783,10 @@ class TicTacToeApp(ctk.CTk):
     def _update_match_clock(self):
         if self.page != "game" or self._result_board is not None:
             return
+        if (self.game.timer_deadline is None and self._recovery_deadline is None
+                and self.connection_state == "connected" and self.game.phase != "PAUSED"
+                and self.game.opponent_status in ("NONE", "ONLINE")):
+            return
         recovery = self._game_recovery_text()
         snapshot = (self.game.timer_kind, self.game.timer_seconds(), recovery, self.game.turn)
         if snapshot == self._clock_snapshot:
@@ -930,7 +959,7 @@ class TicTacToeApp(ctk.CTk):
                             self._refresh()
         if self.winfo_exists():
             self._update_match_clock()
-            self._network_timer = self.after(60, self._poll_network)
+            self._ensure_network_poll()
 
     def _handle_status(self, data: dict[str, object]) -> None:
         state = str(data.get("state", ""))
@@ -1067,6 +1096,8 @@ class TicTacToeApp(ctk.CTk):
                     winner = str(data["symbol"]) if data["result"] == "WIN" else None
                     self._begin_result_view(winner, cancelled=data["result"] == "CANCEL",
                                             inactive=str(data.get("symbol", "")))
+                if kind == "timer":
+                    self._ensure_network_poll()
                 self._refresh()
         except (ValueError, KeyError, AttributeError) as exc:
             self.notice = f"Invalid server game state: {exc}. Connection closed."

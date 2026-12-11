@@ -10,7 +10,7 @@ import tkinter as tk
 from tkinter import font as tkfont
 
 import customtkinter as ctk
-from PIL import Image, ImageChops, ImageDraw, ImageFilter, ImageTk
+from PIL import Image, ImageChops, ImageDraw, ImageFilter, ImageStat, ImageTk
 
 # Average of texture.png: flat label backgrounds then vanish into the paper grain.
 PAPER = "#F8F7F8"
@@ -24,8 +24,14 @@ HEADING_SIZE = 28
 ACTION_SIZE = 16
 BODY_SIZE = 14
 HOVER_INTERVAL_MS = 140
-# ponytail: ~48 MB of Tk images at most; one screen set needs ~4 MP, resizing churns the rest.
-CACHE_PIXELS = 12_000_000
+# ponytail: ~24 MB of Tk images at most; active screens need ~3–4 MP, resizing churns the rest.
+CACHE_PIXELS = 6_000_000
+_ENTRY_INNER_LUT = [round(a * 0.30) for a in range(256)]
+_SHADOW_LUTS = {
+    "raised": [round(a * 0.30) for a in range(256)],
+    "pressed": [round(a * 0.17) for a in range(256)],
+    "rest": [round(a * 0.25) for a in range(256)],
+}
 HAND_FAMILIES = ("Segoe Print", "Purisa", "Comic Neue", "Comic Sans MS")
 ASSET_DIR = Path(__file__).resolve().parent / "assets" / "paper"
 
@@ -42,7 +48,7 @@ class PaperAssets:
         self.root = root
         with Image.open(ASSET_DIR / "texture.png") as image:
             self.texture = image.convert("RGB")
-        self.paper_color = "#%02x%02x%02x" % self.texture.resize((1, 1)).getpixel((0, 0))
+        self.paper_color = "#%02x%02x%02x" % tuple(round(v) for v in ImageStat.Stat(self.texture).mean)
         self._photos = OrderedDict()
         self._pixels = 0
 
@@ -62,18 +68,19 @@ class PaperAssets:
         return photo
 
     def _grain(self, width, height):
-        # Crop at the natural grain: squeezing the whole sheet into a button
-        # turned its fibres into streaks and cost a full Lanczos resize.
-        source_width, source_height = self.texture.size
-        scale = max(1, width / source_width, height / source_height)
-        source = self.texture if scale == 1 else self.texture.resize(
-            (math.ceil(source_width * scale), math.ceil(source_height * scale)),
-            Image.Resampling.BILINEAR)
-        return source.crop((0, 0, width, height))
+        # Seamless tile at native 1:1 grain: no large upscaled intermediate buffer.
+        tw, th = self.texture.size
+        if width <= tw and height <= th:
+            return self.texture.crop((0, 0, width, height))
+        canvas = Image.new("RGB", (width, height))
+        for y in range(0, height, th):
+            for x in range(0, width, tw):
+                canvas.paste(self.texture, (x, y))
+        return canvas
 
     def _torn_piece(self, width, height, pose="strip"):
-        # Tears are rasterized at 2x for smooth edges; grain and shadow are built
-        # at display size, so the shadow blur touches four times fewer pixels.
+        # Only the 1-channel tear mask is rasterized at 2x for antialiased edges;
+        # grain and compositing stay at 1x to avoid 4x RGBA allocations and Lanczos cost.
         w, h = width * 2, height * 2
         sheet = pose.startswith("strip-sheet")
         scale = max(1.4, min(w / 640, h / 240)) if sheet else max(1.4, h / 52)
@@ -94,28 +101,35 @@ class PaperAssets:
                      y + wobble.uniform(-.65, .65) * scale) for x, y in edge]
         offset = -4 if raised else 2 if pose == "strip-pressed" else 0
         edge = [(x, y + offset) for x, y in edge]
-        mask = Image.new("L", (w, h))
-        ImageDraw.Draw(mask).polygon(edge, fill=255)
-        piece = self._grain(width, height).resize((w, h), Image.Resampling.BILINEAR).convert("RGBA")
+        mask2 = Image.new("L", (w, h))
+        ImageDraw.Draw(mask2).polygon(edge, fill=255)
+        mask = mask2.resize((width, height), Image.Resampling.BOX)
+        piece = self._grain(width, height).convert("RGBA")
         # Use the plain paper grain; a second strip layer bakes in a cool band.
-        ImageDraw.Draw(piece).line(edge + [edge[0]], fill="#CFCEC9", width=1)
+        edge1 = [(x * 0.5, y * 0.5) for x, y in edge]
+        ImageDraw.Draw(piece).line(edge1 + [edge1[0]], fill="#CFCEC9", width=1)
         if pose == "strip-entry":
             # A shallow inset follows the torn edge; it is cached with the paper.
-            recessed = Image.new("L", (w, h))
-            recessed.paste(mask, (round(.7 * scale), round(scale)))
+            recessed = Image.new("L", (width, height))
+            recessed.paste(mask, (max(1, round(.35 * scale)), max(1, round(.5 * scale))))
             inner_alpha = ImageChops.multiply(
-                ImageChops.invert(recessed).filter(ImageFilter.GaussianBlur(1.1 * scale)),
+                ImageChops.invert(recessed).filter(ImageFilter.GaussianBlur(.55 * scale)),
                 mask)
-            inner_shadow = Image.new("RGBA", (w, h), (83, 74, 62))
-            inner_shadow.putalpha(inner_alpha.point(lambda alpha: round(alpha * .30)))
+            inner_shadow = Image.new("RGBA", (width, height), (83, 74, 62))
+            inner_shadow.putalpha(inner_alpha.point(_ENTRY_INNER_LUT))
             piece.alpha_composite(inner_shadow)
         piece.putalpha(mask)
-        piece = piece.resize((width, height), Image.Resampling.LANCZOS)
-        shadow = Image.new("RGBA", (width, height), (76, 75, 71, 48))
-        strength = .30 if raised else .17 if pose == "strip-pressed" else .25
-        # Blur radius and drop are halved together with the 2x tear raster.
-        shadow.putalpha(piece.getchannel("A").point(lambda alpha: round(alpha * strength)).filter(
-            ImageFilter.GaussianBlur(1.1 * scale if sheet else 1.2)))
+        lut = _SHADOW_LUTS["raised" if raised else "pressed" if pose == "strip-pressed" else "rest"]
+        blur = 1.1 * scale if sheet else 1.2
+        if width * height > 40_000:
+            # Blur large sheet shadows at half resolution (4x faster, identical softness).
+            small = mask.resize((max(1, width // 2), max(1, height // 2)), Image.Resampling.BILINEAR)
+            shadow_alpha = small.point(lut).filter(ImageFilter.GaussianBlur(blur * 0.5)).resize(
+                (width, height), Image.Resampling.BILINEAR)
+        else:
+            shadow_alpha = mask.point(lut).filter(ImageFilter.GaussianBlur(blur))
+        shadow = Image.new("RGBA", (width, height), (76, 75, 71, 0))
+        shadow.putalpha(shadow_alpha)
         shadow_drop = ((1.75 if raised else 1.25) * scale if sheet else
                        3 if raised else .75 if pose == "strip-pressed" else 1.5)
         result = Image.new("RGBA", (width, height))
@@ -139,6 +153,7 @@ class PaperPanel(ctk.CTkFrame):
         self.torn = torn
         self.lifted = lifted
         self._paper_key = None
+        self._rule_phase = None
         kwargs.setdefault("fg_color", PAPER)
         kwargs.setdefault("corner_radius", 0)
         super().__init__(master, **kwargs)
@@ -163,9 +178,11 @@ class PaperPanel(ctk.CTkFrame):
         backdrop_ruled = self.torn and getattr(self.master, "ruled", False)
         phase_x = -self.winfo_x() % step if backdrop_ruled else 0
         phase_y = -self.winfo_y() % step if backdrop_ruled else 0
-        key = width, height, phase_x, phase_y, self.lifted
-        if key != self._paper_key:
-            self._paper_key = key
+        surface_key = width, height, self.lifted
+        phase = phase_x, phase_y
+        if surface_key != self._paper_key:
+            self._paper_key = surface_key
+            self._rule_phase = phase
             self._canvas.delete("paper-surface")
             assets = assets_for(self)
             if self.torn:
@@ -205,6 +222,17 @@ class PaperPanel(ctk.CTkFrame):
                                height - round(scale(28 if self.torn else 12)), round(scale(42))):
                     self._canvas.create_oval(scale(6 + inset), y, scale(14 + inset), y + scale(8),
                                              fill="#E8E9E3", outline="#D9DCD6", tags="paper-surface")
+        elif backdrop_ruled and phase != self._rule_phase:
+            # Position-only shift: redraw just the aligned grid lines behind the torn edges.
+            self._rule_phase = phase
+            self._canvas.delete("paper-rule")
+            for x in range(phase_x, width, step):
+                self._canvas.create_line(x, 0, x, height, fill="#E0EBF1",
+                                         tags=("paper-surface", "paper-rule"))
+            for y in range(phase_y, height, step):
+                self._canvas.create_line(0, y, width, y, fill="#E0EBF1",
+                                         tags=("paper-surface", "paper-rule"))
+            self._canvas.tag_lower("paper-rule", "paper-texture")
         self._canvas.tag_raise("paper-surface")
 
 
@@ -251,6 +279,7 @@ class PaperButton(ctk.CTkButton):
     """Generated torn paper with editable Canvas text and normal CTk commands."""
     def __init__(self, master, **kwargs):
         self._paper_photo = None
+        self._shown_photo = None
         self._ink_hover = False
         self._ink_focus = False
         self._pressed = False
@@ -285,12 +314,10 @@ class PaperButton(ctk.CTkButton):
             self._text_label.grid_remove()
         width = max(1, round(self._apply_widget_scaling(self._current_width)))
         height = max(1, round(self._apply_widget_scaling(self._current_height)))
-        self._paper_photo = assets_for(self).photo("strip", width, height)
         canvas = self._canvas
         if not canvas.find_withtag("paper-button"):
             canvas.create_image(0, 0, anchor="nw", tags="paper-button")
             canvas.create_text(0, 0, tags="paper-text")
-        canvas.itemconfigure("paper-button", image=self._paper_photo)
         canvas.coords("paper-text", width / 2, height / 2 - 1)
         canvas.itemconfigure("paper-text", text=self._text, font=self._apply_font_scaling(self._font))
         canvas.tag_raise("paper-button")
@@ -310,8 +337,8 @@ class PaperButton(ctk.CTkButton):
         selected = self.tab and self.emphasis and not disabled
         highlighted = not disabled and (self._ink_hover or self._ink_focus or self._pressed or selected)
         self._canvas.itemconfigure("paper-text", fill=color)
-        width = round(self._apply_widget_scaling(self._current_width))
-        height = round(self._apply_widget_scaling(self._current_height))
+        width = max(1, round(self._apply_widget_scaling(self._current_width)))
+        height = max(1, round(self._apply_widget_scaling(self._current_height)))
         pose = "strip-pressed" if self._pressed and not disabled else "strip-raised" if highlighted else "strip"
         if self._hover_active():
             if self._hover_size != (width, height):
@@ -324,7 +351,9 @@ class PaperButton(ctk.CTkButton):
         else:
             self._stop_hover()
             self._paper_photo = assets_for(self).photo(pose, width, height)
-        self._canvas.itemconfigure("paper-button", image=self._paper_photo)
+        if self._paper_photo is not self._shown_photo:
+            self._shown_photo = self._paper_photo
+            self._canvas.itemconfigure("paper-button", image=self._paper_photo)
         lift = round(self._apply_widget_scaling(1 if self._pressed else -2 if highlighted else 0))
         self._canvas.coords("paper-text", width / 2, height / 2 - 1 + lift)
 
@@ -339,6 +368,7 @@ class PaperButton(ctk.CTkButton):
             return
         self._hover_frame = (self._hover_frame + 1) % 3
         self._paper_photo = self._hover_photos[self._hover_frame]
+        self._shown_photo = self._paper_photo
         self._canvas.itemconfigure("paper-button", image=self._paper_photo)
         self._hover_timer = self._timer_owner.after(HOVER_INTERVAL_MS, self._advance_hover)
 

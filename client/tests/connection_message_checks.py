@@ -14,8 +14,9 @@ class ConnectionMessageChecks(unittest.TestCase):
     def setUp(self):
         self.directory = tempfile.TemporaryDirectory()
         self.app = TicTacToeApp(pathlib.Path(self.directory.name) / 'session.json')
-        self.app.after_cancel(self.app._network_timer)
-        self.app._network_timer = None
+        if self.app._network_timer is not None:
+            self.app.after_cancel(self.app._network_timer)
+            self.app._network_timer = None
         self.app.settings['name'] = 'Alice'
         self.app.client = Mock(connected=False, running=False)
         self.app._show_login()
