@@ -94,7 +94,7 @@ with server(environment=dict(os.environ, LD_PRELOAD=str(library)),
     client = NetworkClient("127.0.0.1", port)
     restores = 0
     try:
-        client.start("drop_test", "test-only", "Drop Test", True)
+        assert client.start_guest("drop_test", f"{3:064x}")
         deadline = time.monotonic() + 20
         while time.monotonic() < deadline and restores < 2:
             for event in client.drain_events():

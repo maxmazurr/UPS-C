@@ -36,6 +36,7 @@ class StateTests(unittest.TestCase):
         self.apply("STATE;0;Lobby1;0;other;0;SHORT_LOSS;PAUSED")
         self.apply("RESTORE;X")
         self.apply("UPDATE;9;9;O")
+        self.apply("UPDATE;8;9;X")
         self.apply("TURN;X")
         self.assertIsNone(self.state.board[0][0])
         self.assertEqual(self.state.board[9][9], "O")

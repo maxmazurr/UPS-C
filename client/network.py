@@ -9,6 +9,8 @@ import socket
 import threading
 import time
 
+from .event_log import logger
+
 from .protocol import (
     MAX_BUFFER,
     FrameDecoder,
@@ -48,6 +50,7 @@ class NetworkClient:
         self._password = ""
         self._display_name = ""
         self._register = False
+        self._guest = False
 
     @property
     def connected(self) -> bool:
@@ -59,24 +62,37 @@ class NetworkClient:
         with self._lock:
             return self._fatal_error
 
+    @property
+    def running(self) -> bool:
+        return self._thread is not None and self._thread.is_alive()
+
     def start(
         self,
         login: str,
         password: str,
         display_name: str | None = None,
         register: bool = False,
+        *, guest: bool = False,
     ) -> bool:
         if self._thread is not None:
             return False
         self._login = validate_field(login, 32, "login")
         self._password = validate_field(password, 128, "password")
         self._register = bool(register)
+        self._guest = guest
+        if guest and (len(password) != 64 or any(ch not in '0123456789abcdef' for ch in password)):
+            raise ValueError("invalid session key")
         if self._register:
             self._display_name = validate_field(display_name or "", 64, "display name")
+        logger.info("connect_requested player=%r host=%r port=%d guest=%s",
+                    self._login, self.host, self.port, self._guest)
         self._post("status", state="connecting")
         self._thread = threading.Thread(target=self._run, name="tictactoe-network", daemon=True)
         self._thread.start()
         return True
+
+    def start_guest(self, name: str, key: str) -> bool:
+        return self.start(name, key, guest=True)
 
     def drain_events(self, limit: int = 64) -> list[NetworkEvent]:
         result: list[NetworkEvent] = []
@@ -112,6 +128,8 @@ class NetworkClient:
         return self._send(5, f"MOVE;{row};{column}")
 
     def close(self) -> None:
+        if not self._stop.is_set():
+            logger.info("connection_closed player=%r host=%r port=%d", self._login, self.host, self.port)
         self._stop.set()
         with self._lock:
             sock = self._socket
@@ -125,9 +143,8 @@ class NetworkClient:
                 sock.close()
             except OSError:
                 pass
-        thread = self._thread
-        if thread is not None and thread is not threading.current_thread():
-            thread.join(timeout=0.2)
+        # DNS/connect may still be in progress. The GUI waits asynchronously
+        # for running to become false before starting a replacement worker.
 
     def _send(self, opcode: int, payload: str) -> bool:
         with self._lock:
@@ -140,12 +157,19 @@ class NetworkClient:
                 return False
 
     def _post(self, kind: str, **data: object) -> bool:
+        if kind in ("status", "error"):
+            # Do not log frame data or command payloads (LOGIN/GUEST contain secrets).
+            details = {key: str(data[key])[:256] for key in
+                       ("state", "reason", "message", "seconds", "restored") if key in data}
+            logger.log(40 if kind == "error" else 20, "network %s player=%r details=%r",
+                       kind, self._login, details)
         try:
             self._events.put_nowait(NetworkEvent(kind, data))
             return True
         except queue.Full:
+            logger.error("network_event_overflow player=%r; connection stopped", self._login)
             with self._lock:
-                self._fatal_error = "Слишком много сетевых событий; соединение остановлено"
+                self._fatal_error = "Too many network events; connection stopped"
                 self._connected = False
             self._stop.set()
             return False
@@ -167,6 +191,7 @@ class NetworkClient:
         while not self._stop.is_set():
             sock: socket.socket | None = None
             authenticated_here = False
+            failure_reason = "server_unavailable"
             try:
                 sock = socket.create_connection((self.host, self.port), timeout=3.0)
                 if self._stop.is_set():
@@ -178,8 +203,10 @@ class NetworkClient:
                     return
                 decoder = FrameDecoder()
                 outgoing = bytearray()
-                expected_opcode = 1 if registration_done else 0
-                if registration_done:
+                expected_opcode = 7 if self._guest else 1 if registration_done else 0
+                if self._guest:
+                    outgoing.extend(encode_frame(7, f"{self._login};{self._password}"))
+                elif registration_done:
                     outgoing.extend(encode_frame(1, f"{self._login};{self._password}"))
                 else:
                     outgoing.extend(
@@ -192,9 +219,9 @@ class NetworkClient:
                 while not self._stop.is_set():
                     now = time.monotonic()
                     if authenticated_here and now - last_received > 15.0:
-                        raise TimeoutError("сервер не отвечает")
+                        raise TimeoutError("server is not responding")
                     if not authenticated_here and now - auth_started > 20.0:
-                        raise TimeoutError("сервер не подтвердил вход")
+                        raise TimeoutError("server did not confirm the connection")
 
                     if authenticated_here and now >= next_ping:
                         outgoing.extend(encode_frame(6, "PING"))
@@ -220,7 +247,7 @@ class NetworkClient:
                         except BlockingIOError:
                             chunk = None
                         if chunk == b"":
-                            raise ConnectionError("соединение закрыто сервером")
+                            raise ConnectionError("connection closed by the server")
                         for frame in decoder.feed(chunk) if chunk is not None else ():
                             event = parse_server_frame(frame)
                             last_received = time.monotonic()
@@ -230,18 +257,19 @@ class NetworkClient:
                                 if not event.data["success"]:
                                     # After a network outage the server can retain the old
                                     # transport until its idle timeout. Retry only recovery.
-                                    if (ever_authenticated and expected_opcode == 1
-                                            and event.data["message"] ==
-                                            "USER_HAS_ALREADY_LOGGED_IN_VIA_ANOTHER_CLIENT"):
-                                        raise ConnectionError("ожидание завершения старого соединения")
+                                    if ((ever_authenticated and expected_opcode == 1
+                                         and event.data["message"] == "USER_HAS_ALREADY_LOGGED_IN_VIA_ANOTHER_CLIENT")
+                                            or (self._guest and event.data["message"] == "SESSION_IN_USE")):
+                                        failure_reason = "session_busy"
+                                        raise ConnectionError("waiting for the previous connection to close")
                                     self._post("frame", event=event)
-                                    self._post("status", state="auth_error")
+                                    self._post("status", state="auth_error", reason=event.data["message"])
                                     return
                                 message = str(event.data["message"])
                                 if expected_opcode == 0:
                                     if message not in ("REGISTER_OK", "REGISTER_SUCCESS"):
                                         self._post("frame", event=event)
-                                        self._post("status", state="auth_error")
+                                        self._post("status", state="auth_error", reason=message)
                                         return
                                     registration_done = True
                                     self._post("frame", event=event)
@@ -251,9 +279,10 @@ class NetworkClient:
                                         raise ProtocolError("client output buffer exceeded 64 KiB")
                                     outgoing.extend(login_frame)
                                     continue
-                                if message not in ("LOGIN_OK", "LOGIN_RECONNECT_OK"):
+                                expected = ("GUEST_OK",) if self._guest else ("LOGIN_OK", "LOGIN_RECONNECT_OK")
+                                if message not in expected:
                                     self._post("frame", event=event)
-                                    self._post("status", state="auth_error")
+                                    self._post("status", state="auth_error", reason=message)
                                     return
                                 authenticated_here = True
                                 self._set_connected(True)
@@ -271,19 +300,19 @@ class NetworkClient:
                         except BlockingIOError:
                             sent = None
                         if sent == 0:
-                            raise ConnectionError("не удалось отправить данные")
+                            raise ConnectionError("could not send data")
                         if sent is not None:
                             del outgoing[:sent]
 
                 if self._stop.is_set():
                     break
                 if not authenticated_here:
-                    raise ConnectionError("вход не завершён")
+                    raise ConnectionError("sign-in did not complete")
 
             except ProtocolError as exc:
                 self._set_connected(False)
-                self._post("error", message=f"Некорректный ответ сервера: {exc}")
-                self._post("status", state="manual")
+                self._post("error", message=f"Invalid server response: {exc}")
+                self._post("status", state="manual", reason="protocol_error")
                 return
             except (OSError, TimeoutError, ConnectionError, ValueError) as exc:
                 self._set_connected(False)
@@ -295,7 +324,7 @@ class NetworkClient:
                     if reconnect_deadline is None:
                         reconnect_deadline = now + 60.0
                     if now >= reconnect_deadline:
-                        self._post("status", state="manual", message=str(exc))
+                        self._post("status", state="manual", reason="recovery_expired", message=str(exc))
                         return
                     self._post(
                         "status",
@@ -303,10 +332,10 @@ class NetworkClient:
                         seconds=max(0, int(reconnect_deadline - now)),
                     )
                 elif now - started >= 60.0:
-                    self._post("status", state="manual", message=str(exc))
+                    self._post("status", state="manual", reason=failure_reason, message=str(exc))
                     return
                 else:
-                    self._post("status", state="connecting", message=str(exc))
+                    self._post("status", state="connecting", reason=failure_reason, message=str(exc))
                 self._stop.wait(1.0)
             finally:
                 self._set_connected(False)
@@ -318,4 +347,3 @@ class NetworkClient:
                         pass
 
         self._post("status", state="closed")
-

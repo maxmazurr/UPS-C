@@ -69,6 +69,7 @@ class FrameTests(unittest.TestCase):
         )
         turn = parse_server_frame(Frame(5, "TURN;X"))
         state.apply(snapshot)
+        state.apply(parse_server_frame(Frame(5, "RESTORE;X")))
         state.apply(turn)
         self.assertEqual(state.phase, "PAUSED")
         self.assertFalse(state.can_move(0, 0))

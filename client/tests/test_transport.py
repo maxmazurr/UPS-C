@@ -3,12 +3,94 @@ import socket
 import threading
 import time
 import unittest
+from unittest.mock import Mock, patch
 
 from client.network import NetworkClient
 from client.protocol import encode_frame
 
 
 class TransportTests(unittest.TestCase):
+    def test_first_connection_timeout_has_unavailable_reason(self):
+        client = NetworkClient('127.0.0.1', 5000)
+        with patch('client.network.socket.create_connection', side_effect=OSError('refused')), \
+                patch('client.network.time.monotonic', side_effect=[0, 61]):
+            client._run()
+        self.assertEqual(client.drain_events()[-1].data.get('reason'), 'server_unavailable')
+
+    def test_authenticated_connection_timeout_has_recovery_reason(self):
+        client = NetworkClient('127.0.0.1', 5000)
+        client._guest = True
+        peer = Mock()
+        peer.recv.side_effect = [encode_frame(7, '1;GUEST_OK') + b'\n', b'']
+        clock = [0]
+        post = client._post
+
+        def record(kind, **data):
+            result = post(kind, **data)
+            if data.get('state') == 'reconnecting':
+                clock[0] = 100
+            return result
+
+        with patch('client.network.socket.create_connection', side_effect=[peer, OSError('refused')]), \
+                patch('client.network.select.select', return_value=([peer], [], [])), \
+                patch('client.network.time.monotonic', side_effect=lambda: clock[0]), \
+                patch.object(client._stop, 'wait', return_value=False), \
+                patch.object(client, '_post', side_effect=record):
+            client._run()
+        statuses = [event.data for event in client.drain_events() if event.kind == 'status']
+        self.assertEqual([item['state'] for item in statuses], ['connected', 'reconnecting', 'manual'])
+        self.assertEqual(statuses[-1].get('reason'), 'recovery_expired')
+
+    def test_guest_retries_same_key_after_lost_reply_and_busy_old_transport(self):
+        listener = socket.socket()
+        listener.bind(("127.0.0.1", 0))
+        listener.listen()
+        listener.settimeout(5)
+        errors, requests = [], []
+        key = 'a' * 64
+
+        def serve():
+            try:
+                for reply in (None, "0;SESSION_IN_USE", "1;GUEST_OK"):
+                    with listener.accept()[0] as peer:
+                        peer.settimeout(4)
+                        packet = b''
+                        expected = encode_frame(7, f'Alice;{key}')
+                        while len(packet) < len(expected):
+                            chunk = peer.recv(4096)
+                            if not chunk:
+                                raise AssertionError('Guest request was incomplete')
+                            packet += chunk
+                        requests.append(packet)
+                        if reply is not None:
+                            peer.sendall(encode_frame(7, reply) + b'\n')
+                        if reply == '1;GUEST_OK':
+                            peer.recv(4096)
+            except Exception as exc:
+                errors.append(exc)
+            finally:
+                listener.close()
+
+        thread = threading.Thread(target=serve)
+        thread.start()
+        client = NetworkClient('127.0.0.1', listener.getsockname()[1])
+        events = []
+        try:
+            self.assertTrue(client.start_guest('Alice', key))
+            deadline = time.monotonic() + 6
+            while time.monotonic() < deadline:
+                events.extend(client.drain_events())
+                if client.connected:
+                    break
+                time.sleep(.01)
+            self.assertTrue(client.connected, events)
+            self.assertEqual(requests, [encode_frame(7, f'Alice;{key}')] * 3)
+        finally:
+            client.close()
+            thread.join(5)
+            self.assertFalse(thread.is_alive())
+            self.assertEqual(errors, [])
+
     def test_reconnect_retries_while_server_still_retains_old_transport(self):
         listener = socket.socket()
         listener.bind(("127.0.0.1", 0))
@@ -110,6 +192,16 @@ class TransportTests(unittest.TestCase):
     def test_fragmented_authentication(self):
         events = self.response(encode_frame(1, "1;LOGIN_OK") + b"\n", fragmented=True)
         self.assertTrue(any(e.kind == "status" and e.data["state"] == "connected" for e in events))
+
+    def test_wrong_opcode_before_login_stops_connection(self):
+        events = self.response(encode_frame(6, "1;PONG") + b"\n")
+        self.assertTrue(any(e.kind == "error" for e in events))
+        self.assertTrue(any(e.kind == "status" and e.data["state"] == "manual" for e in events))
+
+    def test_unexpected_success_does_not_authenticate(self):
+        events = self.response(encode_frame(1, "1;READY_OK") + b"\n")
+        self.assertTrue(any(e.kind == "status" and e.data["state"] == "auth_error" for e in events))
+        self.assertFalse(any(e.kind == "status" and e.data["state"] == "connected" for e in events))
 
     def test_missing_account_stops_instead_of_retrying_credentials(self):
         events = self.response(encode_frame(1, "0;USER_NOT_FOUND") + b"\n")

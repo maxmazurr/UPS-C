@@ -44,9 +44,9 @@ def exercise_worker(port, host="127.0.0.1", disconnect=None):
 
     try:
         for index, client in enumerate(clients):
-            assert client.start(f"worker_{index}", "test-only", f"Worker {index}", True)
+            assert client.start_guest(f"worker_{index}", f"{index + 1:064x}")
         pump_until(lambda: all(c.connected for c in clients)
-                   and all(acknowledged(i, "LOGIN_OK") for i in range(2)))
+                   and all(acknowledged(i, "GUEST_OK") for i in range(2)))
         for client in clients:
             assert client.request_rooms()
         pump_until(lambda: all(any(e.kind == "frame" and e.data["event"].kind == "room_list"
@@ -68,6 +68,26 @@ def exercise_worker(port, host="127.0.0.1", disconnect=None):
         pump_until(lambda: any(e.kind == "status" and e.data.get("restored")
                               for e in history[0]), 25 if disconnect else 8)
         pump_until(lambda: states[0].board[9][9] == "X" and states[1].can_move(8, 9))
+        # Finish this restore exchange before the separate cold-start check.
+        # InTCPtor retains delayed sends by fd even after close; a replacement
+        # transport must not inherit its old queued snapshot bytes.
+        restored_at = next(i for i, event in enumerate(history[0])
+                           if event.kind == "status" and event.data.get("restored"))
+        pump_until(lambda: any(event.kind == "frame" and event.data["event"].kind == "room_list"
+                               for event in history[0][restored_at + 1:]))
+        barrier_at = len(history[0])
+        assert clients[0]._send(6, "PING")
+        pump_until(lambda: any(event.kind == "frame" and event.data["event"].kind == "ack"
+                               and event.data["event"].data["message"] == "PONG"
+                               for event in history[0][barrier_at:]))
+        # A replacement worker has no in-memory auth history; the saved key suffices.
+        clients[0].close()
+        clients[0]._thread.join(4)
+        assert not clients[0].running
+        clients[0] = NetworkClient(host, port)
+        states[0] = GameState()
+        assert clients[0].start_guest("worker_0", f"{1:064x}")
+        pump_until(lambda: states[0].board[9][9] == "X" and states[0].turn == "O")
         for index, row, column in ((1,8,9),(0,9,8),(1,8,8),(0,9,7),
                                    (1,8,7),(0,9,6),(1,8,6),(0,9,5)):
             assert clients[index].move(row, column)
@@ -78,7 +98,7 @@ def exercise_worker(port, host="127.0.0.1", disconnect=None):
                 pump_until(lambda: all(s.board[row][column] == symbol for s in states))
         # Keep the connections alive long enough to exercise the worker's PING path.
         pump_until(lambda: all(acknowledged(i, "PONG") for i in range(2)), 8)
-        print("PASS: network workers, automatic reconnect, restored board, full game and PING")
+        print("PASS: guest workers, automatic/cold reconnect, restored board, full game and PING")
     finally:
         for client in clients:
             client.close()
@@ -165,7 +185,11 @@ def exercise(port, host="127.0.0.1"):
             assert not peer.state.can_move(0, 0)
             peer.request(3, "Lobby2", "JOIN_OK")
         a.request(4, "Lobby2", "LEAVE_OK")
-        b.until(lambda e: e.kind == "state" and e.data["room_id"] == -1)
+        assert a.state.room_name == "GENERAL"
+        # The player left alone keeps waiting in the room for a new opponent.
+        b.until(lambda e: e.kind == "state" and e.data["room_name"] == "Lobby2"
+                and e.data["opponent_login"] == "")
+        assert b.state.room_name == "Lobby2" and b.state.phase == "WAITING"
         print("PASS: real server registration, rooms, early READY, edge moves, recovery, five and leave")
     finally:
         for peer in peers:

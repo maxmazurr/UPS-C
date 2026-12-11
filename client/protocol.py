@@ -256,6 +256,13 @@ def parse_server_frame(frame: Frame) -> ServerEvent:
         if len(parts) != 2 or parts[1] not in ("X", "O"):
             raise ProtocolError("invalid TURN event")
         return ServerEvent("turn", frame.opcode, {"symbol": parts[1]})
+    if subtype == "TIMER":
+        if len(parts) != 4 or parts[1] not in ("TURN", "RECONNECT") or parts[2] not in ("X", "O"):
+            raise ProtocolError("invalid TIMER event")
+        milliseconds = _strict_int(parts[3], "timer milliseconds", 0, 60000)
+        return ServerEvent("timer", frame.opcode, {
+            "timer": parts[1], "symbol": parts[2], "milliseconds": milliseconds,
+        })
     if subtype == "UPDATE":
         if len(parts) != 4:
             raise ProtocolError("UPDATE must contain row, column and symbol")
@@ -264,6 +271,19 @@ def parse_server_frame(frame: Frame) -> ServerEvent:
         if parts[3] not in ("X", "O"):
             raise ProtocolError("invalid UPDATE symbol")
         return ServerEvent("update", frame.opcode, {"row": row, "column": column, "symbol": parts[3]})
+    # Additive timeout event: older clients ignore it and still process GENERAL.
+    if subtype == "RESULT":
+        if parts == ["RESULT", "CANCEL", "DISCONNECTED"]:
+            return ServerEvent("end", frame.opcode, {"result": "CANCEL", "reason": "DISCONNECTED"})
+        if len(parts) == 4 and parts[1:3] == ["CANCEL", "INACTIVE"] and parts[3] in ("X", "O"):
+            return ServerEvent("end", frame.opcode, {
+                "result": "CANCEL", "reason": "INACTIVE", "symbol": parts[3],
+            })
+        if len(parts) == 4 and parts[1] == "WIN" and parts[2] in ("X", "O") and parts[3] == "DISCONNECTED":
+            return ServerEvent("end", frame.opcode, {
+                "result": "WIN", "symbol": parts[2], "reason": "DISCONNECTED",
+            })
+        raise ProtocolError("invalid RESULT event")
     if subtype == "END":
         if parts == ["END", "DRAW"]:
             return ServerEvent("end", frame.opcode, {"result": "DRAW"})
