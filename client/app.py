@@ -147,13 +147,14 @@ class TicTacToeApp(ctk.CTk):
         self.connection_dot = tk.Canvas(status, width=16, height=22, bg=BG, highlightthickness=0)
         self.connection_dot.grid(row=0, column=0, padx=(18, 3), pady=(10, 16))
         self.connection_dot.create_oval(3, 7, 11, 15, tags="status-dot")
-        self.connection_badge = ctk.CTkLabel(status, text="Offline", height=24,
+        self.connection_badge = ctk.CTkLabel(status, text="Offline", height=22,
                                               font=ctk.CTkFont(family=hand_family(), size=ACTION_SIZE))
-        self.connection_badge.grid(row=0, column=1)
+        self.connection_badge.grid(row=0, column=1, padx=(0, 6), pady=(7, 13))
         self.connection_label = ctk.CTkLabel(status, text="Not connected", width=1, height=22,
                                               anchor="w", justify="left", wraplength=180,
-                                              text_color=MUTED, font=ctk.CTkFont(size=BODY_SIZE))
-        self.connection_label.grid(row=0, column=2, sticky="w", padx=(10, 20), pady=(10, 16))
+                                              text_color=MUTED,
+                                              font=ctk.CTkFont(family=hand_family(), size=BODY_SIZE))
+        self.connection_label.grid(row=0, column=2, sticky="w", padx=(4, 20), pady=(8, 14))
         self.reconnect_button = PaperButton(header, text="Reconnect", width=154, command=self._reconnect,
                                             state="disabled")
         self.disconnect_button = PaperButton(header, text="Disconnect", width=112, command=self._disconnect)
