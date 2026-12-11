@@ -5,7 +5,9 @@
 #include <fcntl.h>
 #include <poll.h>
 #include <signal.h>
+#include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
@@ -29,14 +31,21 @@ static bool frame_ready(const Connection *client) {
     return result < 0 || (result == 1 && client->input_size >= PROTOCOL_HEADER_SIZE + length);
 }
 
+/* Stop reading, but keep the transport until the replies already queued for
+ * earlier valid requests are sent; the event loop closes it after that. */
+static void stop_reading(Server *server, Connection *client) {
+    client->read_closed = true;
+    connection_consume_input(client, client->input_size, server->now);
+}
+
 static void process_frames(Server *server, Connection *client, size_t *frames) {
     while (!client->remove && *frames < FRAME_BUDGET) {
         int opcode;
         size_t length;
         int result = protocol_header(client->input, client->input_size, &opcode, &length);
         if (result < 0) {
-            logger_warn("Invalid frame header; connection removed");
-            client->remove = true;
+            logger_warn("Invalid frame header; closing after queued replies");
+            stop_reading(server, client);
             return;
         }
         if (result == 0 || client->input_size < PROTOCOL_HEADER_SIZE + length) break;
@@ -47,9 +56,8 @@ static void process_frames(Server *server, Connection *client, size_t *frames) {
         if (error) {
             logger_warn(error);
             server_reply(server, client, opcode, false, error);
-            if (++client->invalid_messages >= 3) {
-                client->read_closed = true;
-                connection_consume_input(client, client->input_size, server->now);
+            if (++client->invalid_messages >= INVALID_MESSAGE_LIMIT) {
+                stop_reading(server, client);
                 break;
             }
         } else if (client->session) {
@@ -92,17 +100,23 @@ static void read_client(Server *server, Connection *client) {
     if (client->read_closed && client->input_size && !frame_ready(client)) client->remove = true;
 }
 
-static bool accept_clients(Server *server, int listener, double *retry_at) {
+static void accept_clients(Server *server, int listener, double *retry_at) {
     for (int i = 0; i < ACCEPT_BUDGET; ++i) {
         int fd = accept(listener, NULL, NULL);
         if (fd < 0) {
             if (errno == EINTR || errno == ECONNABORTED) continue;
-            if (errno == EAGAIN || errno == EWOULDBLOCK) break;
-            if (errno == EMFILE || errno == ENFILE || errno == ENOBUFS || errno == ENOMEM) {
+            if (errno != EAGAIN && errno != EWOULDBLOCK) {
+                /* Out of descriptors or memory, or the incoming connection itself
+                 * failed (accept(2) reports its network error here). Players who
+                 * are already connected keep playing; accepting resumes after a
+                 * pause. A broken listener is detected by poll(), not here. */
+                char message[128];
+                snprintf(message, sizeof(message), "accept failed (%s); retrying in one second",
+                         strerror(errno));
+                logger_warn(message);
                 *retry_at = server->now + 1;
-                break;
             }
-            return false;
+            break;
         }
         size_t slot = 0;
         while (slot < server->connection_capacity && server->connections[slot]) ++slot;
@@ -117,7 +131,6 @@ static bool accept_clients(Server *server, int listener, double *retry_at) {
         connection_init(client, fd, server->now);
         server->connections[slot] = client;
     }
-    return true;
 }
 
 int server_run(Server *server, int listener) {
@@ -165,23 +178,28 @@ int server_run(Server *server, int listener) {
             break;
         }
         if (descriptors[0].revents & (POLLERR | POLLNVAL | POLLHUP)) { status = 1; break; }
+        /* Apply every failed connection of this batch before any command runs:
+         * a MOVE must see its opponent offline whatever their slot order. */
+        for (size_t i = 0; i < count; ++i)
+            if (descriptors[i + 1].revents & (POLLERR | POLLNVAL)) snapshot[i]->remove = true;
         for (size_t i = 0; i < count; ++i) {
             Connection *client = snapshot[i];
             if (!client || client->remove) continue;
             short events = descriptors[i + 1].revents;
-            if (events & (POLLERR | POLLNVAL)) { client->remove = true; continue; }
             if (events & (POLLIN | POLLHUP)) read_client(server, client);
             if (!client->remove && connection_pending(client)) connection_flush(client, IO_BUDGET, server->now);
             if (client->read_closed && !client->input_size && !connection_pending(client)) client->remove = true;
         }
         if (!stop_requested && descriptors[0].revents & POLLIN)
-            if (!accept_clients(server, listener, &accept_retry_at)) { status = 1; break; }
+            accept_clients(server, listener, &accept_retry_at);
         for (size_t i = 0; i < server->connection_capacity; ++i) {
             Connection *client = server->connections[i];
             if (!client || client->remove) continue;
-            if ((!client->session && server->now - client->accepted_at >= 30) ||
-                (client->frame_started_at > 0 && server->now - client->frame_started_at >= 10) ||
-                (connection_pending(client) && server->now - client->output_progress_at >= 30)) {
+            if ((!client->session && server->now - client->accepted_at >= AUTH_SECONDS) ||
+                (client->frame_started_at > 0 &&
+                 server->now - client->frame_started_at >= FRAME_SECONDS) ||
+                (connection_pending(client) &&
+                 server->now - client->output_progress_at >= OUTPUT_STALL_SECONDS)) {
                 client->remove = true;
                 continue;
             }

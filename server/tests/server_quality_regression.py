@@ -32,6 +32,22 @@ def each_list_has_a_reply():
             peer.close()
 
 
+def replies_before_bad_framing_are_delivered():
+    with server() as (port, _):
+        peer = Peer(port)
+        try:
+            # As nc/telnet send it: a valid request, then Enter in the same packet.
+            peer.socket.sendall(frame("06", "PING") + b"\n")
+            peer.expect("1;PONG")
+            peer.socket.settimeout(2)
+            try:
+                assert peer.socket.recv(1) == b"", "connection stayed open after bad framing"
+            except ConnectionResetError:
+                pass
+        finally:
+            peer.close()
+
+
 def room_events():
     with server() as (port, _):
         a, b, observer = Peer(port), Peer(port), Peer(port)
@@ -145,6 +161,7 @@ def thirty_games_survive_room_churn():
 
 
 if __name__ == "__main__":
-    for test in (each_list_has_a_reply, room_events, lobby_rate_limit, thirty_games_survive_room_churn):
+    for test in (each_list_has_a_reply, replies_before_bad_framing_are_delivered, room_events,
+                 lobby_rate_limit, thirty_games_survive_room_churn):
         test()
         print("PASS", test.__name__, flush=True)

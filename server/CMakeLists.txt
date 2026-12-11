@@ -1,4 +1,5 @@
-cmake_minimum_required(VERSION 3.22)
+# Nothing here needs more than CMake 3.16 (Ubuntu 20.04, Debian 11 and newer).
+cmake_minimum_required(VERSION 3.16...3.22)
 project(TicTacToeServer LANGUAGES C)
 
 include(CTest)
@@ -10,7 +11,7 @@ set(CMAKE_C_EXTENSIONS OFF)
 add_compile_definitions(_POSIX_C_SOURCE=200809L)
 add_compile_options(-Wall -Wextra -Wpedantic)
 
-add_executable(TicTacToeServer
+set(SERVER_SOURCES
         src/main.c
         src/game.c
         src/config.c
@@ -21,6 +22,7 @@ add_executable(TicTacToeServer
         src/commands.c
         src/server.c
 )
+add_executable(TicTacToeServer ${SERVER_SOURCES})
 
 target_include_directories(TicTacToeServer PRIVATE src)
 
@@ -53,6 +55,7 @@ if(BUILD_TESTING)
     target_compile_definitions(state_stress PRIVATE STATE_STRESS_CALLOC)
     target_link_options(state_stress PRIVATE -Wl,--wrap=calloc)
     add_test(NAME state_stress COMMAND state_stress)
+    add_test(NAME match_timers COMMAND state_stress --match-timers)
     set_tests_properties(state_stress PROPERTIES TIMEOUT 60)
     add_executable(config_unit tests/config_unit.c src/config.c)
     target_include_directories(config_unit PRIVATE src)
@@ -82,13 +85,14 @@ if(BUILD_TESTING AND Python3_Interpreter_FOUND)
     add_test(NAME deep_network
         COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/deep_network.py $<TARGET_FILE:TicTacToeServer>)
     set_tests_properties(deep_network PROPERTIES TIMEOUT 120 LABELS slow)
+    add_test(NAME startup_regression
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/startup_regression.py $<TARGET_FILE:TicTacToeServer>)
+    set_tests_properties(startup_regression PROPERTIES TIMEOUT 30)
+    # The real server with one injected accept() failure; no production hook.
+    add_executable(accept_fault_server ${SERVER_SOURCES} tests/accept_fault.c)
+    target_include_directories(accept_fault_server PRIVATE src)
+    target_link_options(accept_fault_server PRIVATE -Wl,--wrap=accept)
+    add_test(NAME accept_regression
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/accept_regression.py $<TARGET_FILE:accept_fault_server>)
+    set_tests_properties(accept_regression PROPERTIES TIMEOUT 30)
 endif()
-
-
-add_custom_target(clean_all
-    COMMAND ${CMAKE_BUILD_TOOL} clean
-    COMMAND ${CMAKE_COMMAND} -E rm -f CMakeCache.txt
-    COMMAND ${CMAKE_COMMAND} -E rm -rf CMakeFiles
-    COMMAND ${CMAKE_COMMAND} -E rm -f Makefile cmake_install.cmake
-    COMMENT "Cleaning all CMake build files..."
-)

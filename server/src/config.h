@@ -10,6 +10,9 @@ typedef struct {
     int max_players;
 } Config;
 
+/* Every numeric setting is accepted from 1 up to its limit. */
+enum { CONFIG_PORT_MAX = 65535, CONFIG_LOBBIES_MAX = 32, CONFIG_PLAYERS_MAX = 1024 };
+
 /* Load and validate IPv4, port, lobbies_count and max_players.
  * Missing ip defaults to 0.0.0.0. On failure, *config is unchanged.
  * Lines are limited to 4095 bytes (excluding newline); NUL bytes are invalid.

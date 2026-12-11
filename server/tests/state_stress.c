@@ -207,7 +207,8 @@ static void invariants(void) {
     ++totals.transitions;
     CHECK(s->users == h.users && s->sessions == h.sessions && s->rooms == h.rooms);
     CHECK(s->connections == h.connections);
-    CHECK(s->user_capacity == ((s->config.max_players < 16) ? 64u : (size_t)s->config.max_players * 4));
+    CHECK(s->account_capacity == ((s->config.max_players < 16) ? 64u : (size_t)s->config.max_players * 4));
+    CHECK(s->user_capacity == s->account_capacity + (size_t)s->config.max_players);
     CHECK(s->connection_capacity == (size_t)s->config.max_players * 2 + 16);
     for (size_t i = 0; i < s->user_capacity; ++i) {
         User *u = &s->users[i];
@@ -605,19 +606,19 @@ static void lifetime_edges(void) {
     advance_alive(60 - epsilon, 1);
     CHECK(a->state == SESSION_SHORT_LOSS);
     advance(epsilon);
-    CHECK(a->state == SESSION_LONG_LOSS && event(1, 5, "1;OPP_LONG_LOSS"));
+    CHECK(a->state == SESSION_LONG_LOSS && event(1, 5, "RESULT;WIN;O;DISCONNECTED"));
+    CHECK(event(1, 5, "STATE;-1;GENERAL;0;;0;NONE;WAITING"));
     advance_alive(60 - epsilon, 1);
-    CHECK(a->user && a->room && a->state == SESSION_LONG_LOSS);
-    /* Reconnect at the last representable tested instant in the window. */
+    CHECK(a->user && !a->room && a->state == SESSION_LONG_LOSS);
+    /* Retained identity can reconnect, but the expired match cannot resume. */
     login(0, "alpha");
-    CHECK(client(0)->session == a && !h.s.rooms[0].game.paused);
+    CHECK(client(0)->session == a && !h.s.rooms[0].game.active);
+    CHECK(event(0, 5, "RESULT;WIN;O;DISCONNECTED"));
     disconnect(0);
     advance_alive(120 - epsilon, 1);
     CHECK(a->user != NULL);
     advance(epsilon);
     CHECK(!a->user && !a->room && !a->connection && !b->room);
-    CHECK(event(1, 5, "1;OPP_DISCONNECTED") && event(1, 5, "END;WIN;O"));
-    CHECK(event(1, 5, "STATE;-1;GENERAL;0;;0;NONE;WAITING"));
     User *account = find_user("alpha");
     CHECK(account && account->registration_expires == 0);
     login(0, "alpha");
@@ -655,7 +656,7 @@ static void registry(int players) {
     signup(0, "permanent");
     User *permanent = client(0)->session->user;
     disconnect(0);
-    size_t capacity = h.s.user_capacity;
+    size_t capacity = h.s.account_capacity;
     for (size_t i = 1; i < capacity; ++i) {
         char payload[128];
         snprintf(payload, sizeof(payload), "pending%zu;test-only;Pending%zu", i, i);
@@ -749,8 +750,66 @@ static void completed_games(void) {
     request(0, 3, "Lobby1", NULL); request(1, 3, "Lobby1", NULL);
     request(1, 5, "READY", NULL);
     request(0, 4, "Lobby1", NULL);
-    CHECK(!client(1)->session->room && !h.s.rooms[0].ready[1]);
+    /* Only the leaver returns to GENERAL. The waiting player keeps its readiness
+     * and moves to the first seat, so it plays X in the next game. */
+    CHECK(!client(0)->session->room);
+    CHECK(h.s.rooms[0].players[0] == client(1)->session && !h.s.rooms[0].players[1]);
+    CHECK(h.s.rooms[0].ready[0] && !h.s.rooms[0].ready[1]);
+    CHECK(event(0, 5, "STATE;-1;GENERAL;0;;0;NONE;WAITING"));
+    CHECK(event(1, 5, "STATE;0;Lobby1;1;;0;NONE;WAITING"));
+    request(0, 3, "Lobby1", NULL);
+    request(0, 5, "READY", NULL);
+    CHECK(event(1, 5, "START;X") && event(0, 5, "START;O"));
+    finish();
+}
+
+static void waiting_room_keeps_remaining_player(void) {
+    begin("waiting-room-expiry-keeps-the-other-player", 2, 1);
+    signup(0, "alpha");
+    signup(1, "beta");
+    request(0, 3, "Lobby1", NULL);
+    request(1, 3, "Lobby1", NULL);
+    Session *beta = client(1)->session;
+    disconnect(0);
+    CHECK(beta->room == &h.s.rooms[0]);
+    advance_alive(100, 1);
+    advance(20); /* alpha's retained session expires after 120 seconds */
+    CHECK(beta->room == &h.s.rooms[0]);
+    CHECK(h.s.rooms[0].players[0] == beta && !h.s.rooms[0].players[1]);
+    CHECK(event(1, 5, "1;OPP_DISCONNECTED"));
+    CHECK(event(1, 5, "STATE;0;Lobby1;0;;0;NONE;WAITING"));
+    finish();
+}
+
+static void forfeit_reaches_offline_opponent(void) {
+    begin("leave-during-pause-keeps-forfeit-for-offline-opponent", 2, 1);
+    start_pair();
+    Session *beta = client(1)->session;
+    disconnect(1);
+    CHECK(h.s.rooms[0].game.paused);
+    request(0, 4, "Lobby1", NULL);
+    CHECK(!h.s.rooms[0].game.active && !beta->room);
+    login(1, "beta");
+    /* The player who did not give up must still learn how the match ended. */
+    CHECK(event(1, 5, "END;WIN;O"));
     CHECK(event(1, 5, "STATE;-1;GENERAL;0;;0;NONE;WAITING"));
+    finish();
+}
+
+static void accounts_never_block_guests(void) {
+    begin("full-account-registry-still-admits-guests", 2, 1);
+    for (int i = 0; i < 64; ++i) { /* max(64, 4 * max_players) accounts */
+        char payload[128];
+        snprintf(payload, sizeof(payload), "account%d;test-only;Account%d", i, i);
+        open_peer(0);
+        request(0, 0, payload, NULL);
+        disconnect(0);
+    }
+    open_peer(0);
+    request(0, 0, "overflow;test-only;Overflow", "REGISTRATION_FULL");
+    open_peer(1);
+    request(1, 7, "visitor;cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc", NULL);
+    CHECK(event(1, 7, "1;GUEST_OK"));
     finish();
 }
 
@@ -791,6 +850,7 @@ typedef struct {
     int players[2];
     bool ready[2], active;
     char board[100], turn;
+    double turn_left;
 } RefRoom;
 static struct {
     RefAccount accounts[ACCOUNTS];
@@ -805,6 +865,23 @@ static void ref_clear_room(int room) {
     for (int i = 0; i < 2; ++i)
         if (r->players[i] >= 0) model.accounts[r->players[i]].room = -1;
     *r = (RefRoom){.players = {-1, -1}};
+}
+
+/* Leaving (or expiring from) a room: a match ends for both players, while a
+ * waiting room keeps the other player, moved to the first seat with its readiness. */
+static void ref_leave(int room, int id) {
+    RefRoom *r = &model.rooms[room];
+    if (r->active) {
+        ref_clear_room(room);
+        return;
+    }
+    model.accounts[id].room = -1;
+    if (r->players[0] == id) {
+        r->players[0] = r->players[1];
+        r->ready[0] = r->ready[1];
+    }
+    r->players[1] = -1;
+    r->ready[1] = false;
 }
 
 static bool ref_online(int id) {
@@ -836,6 +913,7 @@ static void ref_tick(void) {
             r->ready[0] = r->ready[1] = false;
             memset(r->board, ' ', sizeof(r->board));
             r->turn = 'X';
+            r->turn_left = 60;
         }
     }
 }
@@ -964,7 +1042,7 @@ static void ref_command(int p, int opcode, int target, int row, int col) {
                 strcpy(response, "1;JOIN_OK");
             } else {
                 if (a->room != target) error = "USER_NOT_IN_LOBBY";
-                else ref_clear_room(target);
+                else ref_leave(target, id);
                 strcpy(response, "1;LEAVE_OK");
             }
         }
@@ -990,7 +1068,7 @@ static void ref_command(int p, int opcode, int target, int row, int col) {
                     r->board[row * 10 + col] = mark;
                     ++totals.moves;
                     if (ref_win(r->board, mark) || memchr(r->board, ' ', 100) == NULL) ref_clear_room(a->room);
-                    else r->turn = mark == 'X' ? 'O' : 'X';
+                    else { r->turn = mark == 'X' ? 'O' : 'X'; r->turn_left = 60; }
                 }
                 strcpy(response, "1;MOVE_OK");
             }
@@ -1028,6 +1106,22 @@ static void ref_command(int p, int opcode, int target, int row, int col) {
 
 static void ref_advance(double delta) {
     double now = h.s.now + delta;
+    for (int i = 0; i < ROOMS; ++i) {
+        RefRoom *r = &model.rooms[i];
+        if (!r->active) continue;
+        if (!ref_paused(r)) {
+            r->turn_left -= delta;
+            if (r->turn_left <= 0) ref_clear_room(i);
+        } else {
+            for (int j = 0; j < 2; ++j) {
+                int id = r->players[j];
+                if (id >= 0 && !ref_online(id) && now - model.accounts[id].lost >= 60) {
+                    ref_clear_room(i);
+                    break;
+                }
+            }
+        }
+    }
     for (int i = 0; i < ACCOUNTS; ++i) {
         RefAccount *a = &model.accounts[i];
         if (a->state == 1) {
@@ -1036,7 +1130,7 @@ static void ref_advance(double delta) {
                 a->state = 2; a->peer = -1; a->lost = now;
             }
         } else if (a->state && now - a->lost >= 120) {
-            if (a->room >= 0) ref_clear_room(a->room);
+            if (a->room >= 0) ref_leave(a->room, i);
             a->state = 0; a->session_address = NULL;
         } else if (a->state == 2 && now - a->lost >= 60) a->state = 3;
     }
@@ -1144,7 +1238,7 @@ static void allocation_failures(void) {
     case_name = "server-init-calloc-failures";
     history_count = 0;
     Config config = {.port = 5000, .max_players = 1024, .lobby_count = 32};
-    size_t expected_bytes = 4096 * sizeof(User) + 1024 * sizeof(Session) +
+    size_t expected_bytes = (4096 + 1024) * sizeof(User) + 1024 * sizeof(Session) +
         32 * sizeof(Room) + 2064 * sizeof(Connection *);
     for (size_t i = 1; i <= 4; ++i) {
         Server s;
@@ -1170,8 +1264,149 @@ static uint32_t argument(const char *text) {
     return (uint32_t)n;
 }
 
+static void guest_sessions(void) {
+    const char *alpha = "alpha;aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const char *beta = "beta;bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    begin("guest-identity-recovery-and-expiry", 2, 1);
+    open_peer(0);
+    request(0, 7, alpha, NULL);
+    CHECK(event(0, 7, "1;GUEST_OK"));
+    request(0, 7, alpha, NULL); /* A repeated request is idempotent. */
+    CHECK(user_count() == 1);
+    open_peer(1);
+    request(1, 7, beta, NULL);
+    open_peer(2);
+    request(2, 7, "alpha;bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "NAME_IN_USE");
+    request(2, 7, alpha, "SESSION_IN_USE");
+    request(2, 7, "third;cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc", "SERVER_FULL");
+    CHECK(user_count() == 2); /* Rejected admission must not reserve a name. */
+    request(0, 3, "Lobby1", NULL);
+    request(1, 3, "Lobby1", NULL);
+    request(0, 5, "READY", NULL);
+    request(1, 5, "READY", NULL);
+    request(0, 5, "MOVE;9;9", NULL);
+    drop_peer(0); /* Also models losing the handshake reply before receiving it. */
+    open_peer(0);
+    request(0, 7, alpha, NULL); /* Recovery works at full capacity. */
+    CHECK(event(0, 5, "RESTORE;X") && event(0, 5, "UPDATE;9;9;X"));
+    CHECK(event(0, 5, "TURN;O") && !h.s.rooms[0].game.paused);
+    request(0, 7, beta, "SESSION_IN_USE"); /* No identity switching. */
+    drop_peer(0);
+    drop_peer(1);
+    advance(120);
+    CHECK(user_count() == 0 && !h.s.rooms[0].players[0]);
+    /* More joins than the old account cap, with no permanent account buildup. */
+    for (int i = 0; i < 70; ++i) {
+        open_peer(0);
+        request(0, 7, alpha, NULL);
+        drop_peer(0);
+        advance(120);
+        CHECK(user_count() == 0);
+    }
+    open_peer(0);
+    request(0, 7, "alpha;short", "INVALID_MESSAGE_FORMAT");
+    request(0, 7, "alpha;AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", "INVALID_MESSAGE_FORMAT");
+    finish();
+}
+
+static void match_timers(void) {
+    const double epsilon = 1.0 / 1024;
+    begin("turn-limit-despite-pings-and-invalid-move", 2, 1);
+    start_pair();
+    CHECK(event(0, 5, "TIMER;TURN;X;60000"));
+    for (int i = 0; i < 2; ++i) {
+        advance(20);
+        request(0, 6, "PING", NULL);
+        request(1, 6, "PING", NULL);
+    }
+    advance(20 - epsilon);
+    CHECK(h.s.rooms[0].game.active);
+    request(1, 5, "MOVE;0;0", "NOT_YOUR_TURN");
+    advance(epsilon);
+    CHECK(event(0, 5, "RESULT;CANCEL;INACTIVE;X"));
+    CHECK(event(1, 5, "RESULT;CANCEL;INACTIVE;X"));
+    CHECK(!h.s.rooms[0].game.active && !client(0)->session->room);
+    request(0, 3, "Lobby1", NULL);
+    CHECK(!h.s.rooms[0].game.active);
+    finish();
+
+    begin("move-refresh-and-pause-preserve-remaining", 2, 1);
+    start_pair();
+    advance(10);
+    request(0, 5, "MOVE;0;0", NULL);
+    CHECK(event(1, 5, "TIMER;TURN;O;60000"));
+    advance(10);
+    disconnect(0);
+    CHECK(event(1, 5, "TIMER;RECONNECT;X;60000"));
+    request(1, 6, "PING", NULL);
+    advance_alive(59, 1);
+    login(0, "alpha");
+    CHECK(h.s.rooms[0].game.active && !h.s.rooms[0].game.paused);
+    CHECK(event(0, 5, "TIMER;TURN;O;50000"));
+    CHECK(event(1, 5, "TIMER;TURN;O;50000"));
+    for (int i = 0; i < 2; ++i) {
+        advance(20);
+        request(0, 6, "PING", NULL);
+        request(1, 6, "PING", NULL);
+    }
+    advance(10);
+    CHECK(event(0, 5, "RESULT;CANCEL;INACTIVE;O"));
+    finish();
+
+    begin("reconnect-at-deadline-cannot-revive-match", 2, 1);
+    start_pair();
+    disconnect(0);
+    advance_alive(59, 1);
+    h.s.now += 1; /* LOGIN must enforce deadlines before attaching. */
+    login(0, "alpha");
+    CHECK(event(1, 5, "RESULT;WIN;O;DISCONNECTED"));
+    CHECK(event(0, 5, "RESULT;WIN;O;DISCONNECTED"));
+    CHECK(!h.s.rooms[0].game.active && !client(0)->session->room);
+    finish();
+
+    begin("both-offline-annul-and-deliver-on-reconnect", 2, 1);
+    start_pair();
+    disconnect(0);
+    advance(5);
+    disconnect(1);
+    advance(55);
+    CHECK(!h.s.rooms[0].game.active);
+    login(0, "alpha");
+    CHECK(event(0, 5, "RESULT;CANCEL;DISCONNECTED"));
+    login(1, "beta");
+    CHECK(event(1, 5, "RESULT;CANCEL;DISCONNECTED"));
+    finish();
+
+    begin("late-move-does-not-win-race-with-tick", 2, 1);
+    start_pair();
+    for (int i = 0; i < 2; ++i) {
+        advance(20);
+        request(0, 6, "PING", NULL);
+        request(1, 6, "PING", NULL);
+    }
+    h.s.now += 20;
+    request(0, 5, "MOVE;0;0", "LOBBY_NOT_FOUND");
+    CHECK(event(1, 5, "RESULT;CANCEL;INACTIVE;X"));
+    CHECK(!h.s.rooms[0].game.active);
+    finish();
+
+    begin("silent-survivor-must-not-receive-walkover", 2, 1);
+    start_pair();
+    disconnect(0);
+    /* Timeout sweep delayed until both the match and peer idle limits passed. */
+    advance(60);
+    login(1, "beta");
+    CHECK(event(1, 5, "RESULT;CANCEL;DISCONNECTED"));
+    finish();
+}
+
 int main(int argc, char **argv) {
     setvbuf(stdout, NULL, _IOLBF, 0);
+    if (argc == 2 && strcmp(argv[1], "--match-timers") == 0) {
+        match_timers();
+        puts("PASS match timers");
+        return 0;
+    }
     if (argc == 2 && strcmp(argv[1], "--pending-disconnect") == 0) {
         pending_disconnect();
         puts("PASS pending-disconnect regression");
@@ -1184,6 +1419,7 @@ int main(int argc, char **argv) {
 #ifdef STATE_STRESS_CALLOC
     allocation_failures();
 #endif
+    guest_sessions();
     credentials();
     bad_commands();
     queued_list_replies();
@@ -1192,6 +1428,9 @@ int main(int argc, char **argv) {
     registry(2);
     registry(1024);
     completed_games();
+    waiting_room_keeps_remaining_player();
+    forfeit_reaches_offline_opponent();
+    accounts_never_block_guests();
     output_limit();
     printf("PASS directed cases=%u commands=%" PRIu64 " checks=%" PRIu64 "\n",
            totals.cases, totals.commands, totals.checks);

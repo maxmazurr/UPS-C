@@ -54,7 +54,7 @@ def malformed_and_fragmented():
                 offset += size
             for _ in range(2000):
                 probe.expect("1;PONG")
-            for opcode in range(7, 100):
+            for opcode in range(8, 100):
                 peer = Peer(port)
                 try:
                     peer.request(f"{opcode:02}", "", "0;UNKNOWN_OPCODE")
@@ -115,10 +115,14 @@ def identity_and_error_budget():
             peer.close()
 
 
-def pending_disconnect_blocks_move():
+def pending_disconnect_blocks_move(opponent_first=True):
     with server() as (port, process):
-        # O connects first, so its failed socket is examined before X's MOVE.
-        opponent, player = Peer(port), Peer(port)
+        # The outcome must not depend on which socket the server examines first
+        # in the poll batch; both connection orders are run.
+        if opponent_first:
+            opponent, player = Peer(port), Peer(port)
+        else:
+            player, opponent = Peer(port), Peer(port)
         try:
             player.login("moving_x")
             opponent.login("gone_o")
@@ -157,10 +161,16 @@ def pending_disconnect_blocks_move():
                 player.request("05", "MOVE;0;0", "1;MOVE_OK")
             finally:
                 recovered.close()
-            print("PASS detected disconnect rejects a move in the same poll batch", flush=True)
+            order = "opponent" if opponent_first else "mover"
+            print(f"PASS detected disconnect rejects a move in the same poll batch ({order} connected first)",
+                  flush=True)
         finally:
             player.close()
             opponent.close()
+
+
+def pending_disconnect_blocks_move_mover_first():
+    pending_disconnect_blocks_move(opponent_first=False)
 
 
 def maximum_capacity():
@@ -373,7 +383,8 @@ def stalled_output_and_trickled_input():
 
 if __name__ == "__main__":
     checks = (malformed_and_fragmented, identity_and_error_budget,
-              pending_disconnect_blocks_move, maximum_capacity, connection_cap_and_reuse,
+              pending_disconnect_blocks_move, pending_disconnect_blocks_move_mover_first,
+              maximum_capacity, connection_cap_and_reuse,
               concurrent_games_and_churn, stalled_output_and_trickled_input)
     selected = os.environ.get("UPS_DEEP_CHECK")
     if selected and selected not in {check.__name__ for check in checks}:

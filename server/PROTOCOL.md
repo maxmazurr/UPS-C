@@ -31,6 +31,28 @@ frames and consume multiple complete frames from the same buffer.
 | `05` | `READY` | Become ready in the current waiting room |
 | `05` | `MOVE;row;column` | Play at coordinates 0 through 9 |
 | `06` | `PING` | Keepalive; response payload is `1;PONG` |
+| `07` | `name;key` | Enter as a guest or restore the matching retained session |
+
+### Guest entry (default Python client)
+
+No registration or user password is required. Name is 1–32 printable ASCII bytes,
+subject to the field restrictions below. The client generates a random 256-bit key
+with the OS random source, encodes it as 64 lowercase hex digits and saves it
+**before the first request**. Every retry sends the same name/key. This makes a
+lost initial acknowledgement recoverable without a second registration step.
+
+A free name creates a guest and session atomically. The response is `1;GUEST_OK`,
+then STATE, followed by RESTORE/UPDATE/TURN when a retained game exists (the same
+ordering as login). An occupied name with a different key returns `NAME_IN_USE`;
+the matching key on a different online connection returns `SESSION_IN_USE`.
+Repeating the request on the same authenticated connection only acknowledges it.
+Identity switching is forbidden. Recovery works at full session capacity.
+Keys are neither echoed nor logged. Guest identity storage is bounded by session
+capacity and is freed at final session expiry; a name can then start a fresh game.
+After server restart all games/sessions are gone and entry creates a fresh session.
+
+Commands 00/01 remain available for compatibility with older clients and tests;
+the current GUI exposes only guest entry. Legacy LOGIN cannot access guest records.
 
 Fields are exact, nonempty printable ASCII, without leading/trailing whitespace or
 `;`, `[`, `]`, `,`. Login/password/display-name limits are 32/128/64 bytes;
@@ -42,7 +64,10 @@ Normal responses use the request opcode and payload `1;RESULT` or `0;ERROR`.
 Each rejected command counts toward three errors per connection, including failed
 business requests. The third error is queued, further requests are discarded,
 and the connection closes after output drains (subject to the output deadline).
-Malformed magic/opcode/length framing closes immediately.
+Malformed magic/opcode/length framing stops reading at once and the connection
+is closed in the same way: replies already queued for earlier valid requests
+are still sent first. A trailing LF after a request (as typed with nc/telnet) is
+invalid framing, but the reply to that request is delivered before the close.
 
 Room lists use opcode `02` and `1;MENU[LOBBY[id;name;count/2;hasGame;names];...]`.
 Room lists and game events may arrive unsolicited; do not assume the next received
@@ -64,7 +89,9 @@ three-error limit. Checks are ordered; the first failed check determines the cod
 | --- | --- |
 | `INVALID_MESSAGE_FORMAT` | Wrong field count, invalid text/length, nonempty LIST payload, or invalid/overflowing integer |
 | `INVALID_PING_FORMAT` | PING payload is not exactly `PING` |
-| `UNKNOWN_OPCODE` | Numeric opcode is outside the implemented commands 00–06 |
+| `UNKNOWN_OPCODE` | Numeric opcode is outside the implemented commands 00–07 |
+| `NAME_IN_USE` | Guest name is reserved by another key or a legacy account |
+| `SESSION_IN_USE` | Guest session is online elsewhere, or identity switching was attempted |
 | `UNKNOWN_GAME_SUBTYPE` | Opcode 05 subtype is neither READY nor MOVE |
 | `UNAUTHORIZED` | LIST/JOIN/LEAVE/game command requires an online authenticated session |
 | `USER_ALREADY_LOGGED_IN` | REGISTER was sent on an authenticated connection |
@@ -80,7 +107,7 @@ three-error limit. Checks are ordered; the first failed check determines the cod
 | `LOBBY_IS_FULL` | Both player slots are occupied, including retained offline players |
 | `USER_NOT_IN_LOBBY` | LEAVE room is not the player's current room |
 | `GAME_ALREADY_STARTED` | READY was sent during an active game |
-| `GAME_NOT_STARTED` | MOVE was sent before start, during pause, or after an opponent's detected disconnection |
+| `GAME_NOT_STARTED` | MOVE was sent before start, during pause, or after an opponent's detected disconnection (including one detected in the same `poll()` batch as the MOVE: failed connections are applied before any command of that batch) |
 | `NOT_YOUR_TURN` | MOVE belongs to the other player's turn |
 | `INVALID_MOVE` | Coordinates are outside 0–9 or the cell is occupied |
 | `RATE_LIMITED` | LIST/JOIN/LEAVE token budget is exhausted |
@@ -91,6 +118,16 @@ three-error limit. Checks are ordered; the first failed check determines the cod
 - `TURN;X` / `TURN;O`: current turn.
 - `UPDATE;row;column;symbol`: accepted move.
 - `END;WIN;symbol` / `END;DRAW`: game finished.
+- `TIMER;TURN;symbol;milliseconds` / `TIMER;RECONNECT;symbol;milliseconds`:
+  server-authoritative remaining time (integer 0–60000). Sent on start, accepted
+  move, loss, resume and restoration; clients count down locally between events.
+  A reconnect timer identifies the earliest disconnected player's deadline.
+- `RESULT;CANCEL;INACTIVE;symbol`: no move within 60 seconds; match annulled.
+- `RESULT;WIN;symbol;DISCONNECTED`: opponent did not reconnect within 60 seconds.
+- `RESULT;CANCEL;DISCONNECTED`: no online player remains when recovery expires.
+  These additive events leave legacy END/STATE framing unchanged. Older clients
+  ignore TIMER/RESULT and still return to rooms on GENERAL; updated clients show
+  the countdown and reason. Use matching current server/client for the full UI.
 - `1;OPP_SHORT_LOSS`, `1;OPP_LONG_LOSS`, `1;OPP_BACK`, `1;OPP_DISCONNECTED`:
   opponent availability notifications. Short loss pauses an active game;
   moves remain forbidden until both players reconnect.
@@ -99,9 +136,15 @@ three-error limit. Checks are ordered; the first failed check determines the cod
   `NONE`, `ONLINE`, `SHORT_LOSS`, `LONG_LOSS` or `DISCONNECTED`; phase is
   `WAITING`, `ACTIVE` or `PAUSED`.
 - A general-lobby snapshot is `STATE;-1;GENERAL;0;;0;NONE;WAITING`. It is also
-  sent when a room is cleared after a win, draw, leave or final disconnection.
+  sent to both players when a match ends (win, draw, leave, timeout), and to a
+  player who leaves a waiting room.
+- In a waiting room (no match started) LEAVE or final session expiry removes
+  only that player. The other player stays, keeps its readiness and moves to the
+  first seat (X in the next game); it receives an updated room STATE with an
+  empty opponent (`STATE;0;Lobby1;1;;0;NONE;WAITING`), preceded by
+  `1;OPP_DISCONNECTED` when the opponent's session expired.
 - For an existing game the login snapshot is followed by `RESTORE;symbol`,
-  an `UPDATE` for each occupied square and `TURN;symbol`. Clear the old board
+  an `UPDATE` for each occupied square, `TURN;symbol` and TIMER. Clear the old board
   at RESTORE before applying updates. This sequence is queued in one event-loop
   dispatch, without another game command interleaving. The snapshot reflects the
   resumed phase if both players are online; otherwise it remains PAUSED.
@@ -109,9 +152,23 @@ three-error limit. Checks are ordered; the first failed check determines the cod
 Keepalive silence of 30 seconds closes the old transport and starts short loss.
 A physical FIN/RST starts short loss immediately after detection. At 60 seconds
 **since disconnection**, loss becomes long; at 120 seconds the retained session
-expires. The same credentials restore it throughout the retention interval,
+expires. The same guest name/key (or legacy credentials) restore it throughout the retention interval,
 even when the session capacity is full. After expiry, login creates a fresh session.
-The opponent wins an abandoned active game; both room memberships are cleared.
+Active matches have a separate **60-second reconnect limit**, starting when the
+server detects loss. At expiry the online opponent wins; if neither player is
+online, the match is annulled. Both memberships are cleared. A missed RESULT is
+retained in the disconnected session and delivered after LOGIN_OK/GUEST_OK and
+before GENERAL on reattach, until the 120-second session expiry. If the online
+player LEAVEs the paused match instead of waiting, the disconnected opponent wins
+by forfeit: its `END;WIN;symbol` is retained and delivered the same way.
+Reconnecting after 60 seconds restores the identity, not the finished match.
+
+Each turn allows **60 seconds** from start/the last accepted move. PING and
+rejected moves do not extend it. Expiry annuls the match without a winner. Loss
+pauses the remaining turn time; successful reconnection resumes that remainder,
+not a fresh minute. Deadlines are checked before commands and in the event loop;
+a move/reconnect at or after the deadline cannot revive the match. Normal wins,
+draws and explicit LEAVE keep their existing behavior.
 
 The game and retained-session lifetimes are separate:
 
@@ -122,9 +179,10 @@ stateDiagram-v2
     WAITING --> ACTIVE: both READY and online
     ACTIVE --> PAUSED: player connection lost
     PAUSED --> ACTIVE: both players online again
-    ACTIVE --> GENERAL: win, draw or LEAVE
-    PAUSED --> GENERAL: LEAVE or final session expiry
-    WAITING --> GENERAL: LEAVE or final session expiry
+    ACTIVE --> GENERAL: win, draw, LEAVE or 60s without move
+    PAUSED --> GENERAL: LEAVE or 60s reconnect expiry
+    WAITING --> GENERAL: own LEAVE or own final session expiry
+    WAITING --> WAITING: opponent LEAVE or expiry (stay, now first seat)
 ```
 
 ```mermaid
@@ -143,14 +201,19 @@ The client's retry/manual-reconnect policy is separate from server retention.
 
 ## Limits and lifetime
 
-- Config: `ip`, port 1–65535, `lobbies_count` 1–32, `max_players` 1–1024.
+- Config: `ip`, port 1–65535, `lobbies_count` 1–32, `max_players` 1–1024. The
+  file is `config.txt` in the working directory unless a path is passed as the
+  server's only argument. Startup errors name the file, the limits or the
+  address that could not be used.
 - Input/output buffering: 64/256 KiB per connection. Connection cap:
   `2 * max_players + 16`; retained sessions count against `max_players`.
 - Authenticate within 30 seconds, finish an incomplete frame within 10 seconds,
   and make output progress within 30 seconds. PING before login does not extend
   the authentication deadline.
 - Send a valid command/keepalive more frequently than every 30 seconds after login.
-- Accounts and sessions are in memory only; restarting the server clears them.
+- Guest identities, legacy accounts and sessions are in memory only; restarting
+  the server clears them. Guest records expire with the session; legacy accounts
+  retain their previous lifetime below.
 - Each TCP connection can successfully register one account; another registration
   returns `REGISTRATION_LIMIT_REACHED`. A newly registered account must complete
   its first successful LOGIN within 30 seconds or it is deleted, freeing its slot.
@@ -161,6 +224,11 @@ The client's retry/manual-reconnect policy is separate from server retention.
   `REGISTRATION_FULL`; existing accounts can still log in. `SERVER_FULL` refers
   specifically to retained session capacity. Repeated new connections can fill
   pending slots temporarily, but unclaimed slots expire without a restart.
+  Guests have separate storage, one slot per session, so registered accounts
+  never prevent guest entry.
+- A failed `accept()` (no free descriptors or memory, or a network error of the
+  incoming connection) is logged and pauses accepting for one second. Players
+  who are already connected are not affected.
 - No encryption is used, as required by the assignment. Do not use real passwords.
 
 ## Logging
@@ -171,13 +239,34 @@ length-limited records to a bounded nonblocking pipe; the writer handles
 `server.log`, stdout and stderr. A full pipe drops new records. A blocked sink
 therefore cannot stall clients or cause unbounded memory growth, but logs are
 best effort during overload or output failures. Shutdown gives the writer a
-short drain interval, then terminates it if necessary. Logger setup failure
-disables logging rather than falling back to blocking output.
+short drain interval, then terminates it if necessary. The writer leaves the
+terminal's process group, so Ctrl-C stops only the server and the records written
+during shutdown are kept. Logger setup failure disables logging rather than
+falling back to blocking output. The log begins with `Server started on
+ip:port, rooms=N, max_players=N` and ends with `Server stopped`.
 Normal logs identify the player login and room for registration/login, readiness,
 joining/leaving, game start/result, short/long loss, reconnect and expiry.
 Rejected commands and invalid headers are recorded without raw payloads or passwords.
 
 ## Validation
+
+The Python client also validates game-state transitions. START requires a room
+and a new game; ordinary UPDATE requires an active, unpaused game, the announced
+symbol's turn and an empty cell. Each UPDATE consumes the announced TURN, so a
+second UPDATE cannot be accepted without the next valid TURN. TURN must match
+the X/O counts (X starts) and cannot continue a won or full board.
+
+Recovery is distinct: active/paused STATE permits RESTORE, followed by unique
+UPDATE cells in row order, then TURN. These cells are staged, not treated as live
+moves, and committed only after the complete position is validated. A malformed
+snapshot, wrong turn, occupied cell or move outside the game closes the client's
+transport on the first violation. Later events already queued from that transport
+are not applied. Cached timeout RESULT before GENERAL on reauthentication remains
+valid. There is no new wire field or dependency.
+
+Online clients log connection/recovery, player/room/game state and validation
+failures to `~/.tictactoe/client.log` (1 MiB rotation, two backups). File I/O errors
+fall back to console output. Raw frames, passwords and session keys are excluded.
 
 `ctest --test-dir server/build --output-on-failure` runs stdlib Python TCP checks.
 The real-clock timeout test takes about 123 seconds; `-LE slow` excludes it for

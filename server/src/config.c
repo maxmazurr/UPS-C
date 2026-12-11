@@ -62,11 +62,11 @@ static void parse_line(Config *config, char *line)
             memcpy(config->ip, value, length + 1);
         }
     } else if (strcmp(key, "port") == 0) {
-        config->port = parse_number(value, 65535);
+        config->port = parse_number(value, CONFIG_PORT_MAX);
     } else if (strcmp(key, "lobbies_count") == 0) {
-        config->lobby_count = parse_number(value, 32);
+        config->lobby_count = parse_number(value, CONFIG_LOBBIES_MAX);
     } else if (strcmp(key, "max_players") == 0) {
-        config->max_players = parse_number(value, 1024);
+        config->max_players = parse_number(value, CONFIG_PLAYERS_MAX);
     }
 }
 

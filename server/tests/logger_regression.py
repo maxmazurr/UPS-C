@@ -34,14 +34,15 @@ def assert_gone(pid):
 
 
 @contextlib.contextmanager
-def running_server(directory, *, stdout, stderr=None):
+def running_server(directory, *, stdout, stderr=None, own_group=False):
     with socket.socket() as probe:
         probe.bind(("127.0.0.1", 0))
         port = probe.getsockname()[1]
     (directory / "config.txt").write_text(
         f"ip=127.0.0.1\nport={port}\nlobbies_count=1\nmax_players=2\n")
     process = subprocess.Popen([BINARY], cwd=directory, stdout=stdout,
-                               stderr=stderr if stderr is not None else stdout)
+                               stderr=stderr if stderr is not None else stdout,
+                               start_new_session=own_group)
     peer = None
     try:
         for _ in range(200):
@@ -136,6 +137,42 @@ def dead_writer_does_not_kill_server():
             assert_gone(child)
 
 
+def terminal_interrupt_keeps_final_records():
+    with tempfile.TemporaryDirectory(prefix="ttt-logger-interrupt-") as temp:
+        root = pathlib.Path(temp)
+        with running_server(root, stdout=subprocess.DEVNULL, own_group=True) as (process, peer):
+            child = writer_pid(process.pid)
+            peer.login("witness")
+            peer.request("06", "PING", "1;PONG")
+            # Ctrl-C in a terminal signals the whole foreground process group.
+            os.killpg(process.pid, signal.SIGINT)
+            process.wait(timeout=3)
+            assert process.returncode == 0, process.returncode
+            assert_gone(child)
+        log = (root / "server.log").read_text()
+        assert "SHORT_LOSS user=witness" in log, "records written during shutdown were lost"
+        assert log.rstrip().endswith("Server stopped"), "missing the final shutdown record"
+
+
+def stop_by_name_keeps_final_records():
+    with tempfile.TemporaryDirectory(prefix="ttt-logger-pkill-") as temp:
+        root = pathlib.Path(temp)
+        with running_server(root, stdout=subprocess.DEVNULL) as (process, peer):
+            child = writer_pid(process.pid)
+            peer.login("witness")
+            peer.request("06", "PING", "1;PONG")
+            # `pkill TicTacToeServer` / `killall` also signal the log writer,
+            # which carries the same name; it must still drain the last records.
+            os.kill(child, signal.SIGTERM)
+            os.kill(process.pid, signal.SIGTERM)
+            process.wait(timeout=3)
+            assert process.returncode == 0, process.returncode
+            assert_gone(child)
+        log = (root / "server.log").read_text()
+        assert "SHORT_LOSS user=witness" in log, "records written during shutdown were lost"
+        assert log.rstrip().endswith("Server stopped"), "missing the final shutdown record"
+
+
 def player_and_game_events():
     with tempfile.TemporaryDirectory(prefix="ttt-logger-events-") as temp:
         root = pathlib.Path(temp)
@@ -176,6 +213,7 @@ def player_and_game_events():
 
 if __name__ == "__main__":
     for check in (undrained_console, blocked_log_file, parent_kill_removes_writer,
-                  dead_writer_does_not_kill_server, player_and_game_events):
+                  dead_writer_does_not_kill_server, terminal_interrupt_keeps_final_records,
+                  stop_by_name_keeps_final_records, player_and_game_events):
         check()
         print("PASS", check.__name__, flush=True)

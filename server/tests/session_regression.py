@@ -51,13 +51,18 @@ def game_lifecycle():
         a.request("04", "Lobby1", "1;LEAVE_OK")
         b.expect("END;WIN;O")
         b.expect(GENERAL)
-        # Waiting-room leave also clears both memberships.
+        # Leaving a waiting room returns only the leaver; the other keeps waiting
+        # with its readiness and moves to the first seat.
         for peer in (a, b):
             peer.request("03", "Lobby1", "1;JOIN_OK")
+        b.request("05", "READY", "1;READY_OK")
         a.request("04", "Lobby1", "1;LEAVE_OK")
-        b.expect(GENERAL)
+        b.expect("STATE;0;Lobby1;1;;0;NONE;WAITING")
+        a.request("03", "Lobby1", "1;JOIN_OK")
+        a.request("05", "READY", "1;READY_OK")
+        b.expect("START;X")
+        a.expect("START;O")
         for peer in (a, b):
-            peer.request("03", "Lobby2", "1;JOIN_OK")
             peer.close()
 
 

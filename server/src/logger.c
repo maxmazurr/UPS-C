@@ -45,6 +45,13 @@ static void logger_child(int read_fd, pid_t expected_parent)
     if (prctl(PR_SET_PDEATHSIG, SIGKILL) < 0 || getppid() != expected_parent) {
         _exit(1);
     }
+    /* Leave the terminal's process group (Ctrl-C) and ignore stop signals sent
+     * by name (pkill/killall also match this copy): only the server stops on
+     * them, and the writer drains the final records and exits at end of input.
+     * A stuck writer is still killed by logger_shutdown with SIGKILL. */
+    (void)setsid();
+    signal(SIGTERM, SIG_IGN);
+    signal(SIGINT, SIG_IGN);
     int file_fd = open("server.log", O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0666);
     char input[PIPE_BUF];
     char line[LINE_BYTES];

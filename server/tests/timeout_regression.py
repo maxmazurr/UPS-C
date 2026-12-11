@@ -109,24 +109,24 @@ with server() as (port, process):
                 print("PASS RST, idle socket invalidation, reconnect at 35 s, paused moves", flush=True)
             if elapsed >= 65 and not restored_long:
                 d.request("06", "PING", "1;PONG")
-                assert "1;OPP_LONG_LOSS" in d.events, "long-loss notification missing"
+                assert "RESULT;WIN;O;DISCONNECTED" in d.events, "60-second reconnect deadline missing"
                 h = connect("both_o")
-                h.expect("RESTORE;O")
-                h.expect("TURN;X")
-                g.request("05", "MOVE;0;0", "1;MOVE_OK")
+                h.expect("RESULT;WIN;X;DISCONNECTED")
+                h.expect("STATE;-1;GENERAL;0;;0;NONE;WAITING")
+                g.request("05", "MOVE;0;0", "0;LOBBY_NOT_FOUND")
                 active.append(h)
                 restored_long = True
-                print("PASS long-loss notification and reconnect at 65 s", flush=True)
+                print("PASS match ends at 60 s; reconnect at 65 s receives retained result", flush=True)
             time.sleep(.1)
         d.request("06", "PING", "1;PONG")
-        assert "1;OPP_DISCONNECTED" in d.events
-        assert any(event.startswith("END;WIN;") for event in d.events)
+        assert "RESULT;WIN;O;DISCONNECTED" in d.events
+        assert "RESULT;CANCEL;INACTIVE;X" in b.events, "idle turn did not expire after resume"
         d.request("03", "Lobby2", "1;JOIN_OK")  # no retained old membership
         c = connect("expired")  # expired account starts a fresh session
         c.request("03", "Lobby2", "1;JOIN_OK")
         log_path = pathlib.Path(f"/proc/{process.pid}/cwd/server.log")
-        expected_logs = ("LONG_LOSS user=expired room=Lobby2",
-                         "SESSION_EXPIRED user=expired room=Lobby2",
+        expected_logs = ("GAME_RECONNECT_TIMEOUT",
+                         "SESSION_EXPIRED user=expired",
                          "REGISTRATION_EXPIRED user=unused")
         deadline = time.monotonic() + 2
         while True:

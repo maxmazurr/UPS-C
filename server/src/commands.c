@@ -12,20 +12,79 @@ static const char *register_user(Server *server, Connection *client, Field *fiel
     server_timeouts(server);
     if (client->registered_account) return "REGISTRATION_LIMIT_REACHED";
     User *available = NULL;
+    size_t accounts = 0;
     for (size_t i = 0; i < server->user_capacity; ++i) {
         User *user = &server->users[i];
-        if (!user->used) { if (!available) available = user; }
-        else if (field_equal(fields[0], user->login)) return "USER_ALREADY_EXISTS";
+        if (!user->used) { if (!available) available = user; continue; }
+        if (field_equal(fields[0], user->login)) return "USER_ALREADY_EXISTS";
+        if (!user->guest) ++accounts;
     }
-    if (!available) return "REGISTRATION_FULL";
+    /* The remaining slots belong to guests, one per possible session. */
+    if (!available || accounts >= server->account_capacity) return "REGISTRATION_FULL";
     field_copy(fields[0], available->login, sizeof(available->login));
     field_copy(fields[1], available->password, sizeof(available->password));
     field_copy(fields[2], available->name, sizeof(available->name));
     available->used = true;
-    available->registration_expires = server->now + 30;
+    available->registration_expires = server->now + REGISTRATION_SECONDS;
     client->registered_account = true;
     logger_event("REGISTERED", available->login, NULL);
-    server_reply(server, client, 0, true, "REGISTER_OK");
+    server_reply(server, client, OP_REGISTER, true, "REGISTER_OK");
+    return NULL;
+}
+
+/* Both entry commands share the same ownership, limits and restore ordering. */
+static const char *attach_session(Server *server, Connection *client, User *user, int opcode) {
+    bool guest = opcode == OP_GUEST;
+    const char *busy = guest ? "SESSION_IN_USE" : "USER_HAS_ALREADY_LOGGED_IN_VIA_ANOTHER_CLIENT";
+    const char *ok = guest ? "GUEST_OK" : "LOGIN_OK";
+    if (client->session) {
+        if (client->session->user != user) return busy;
+        server_reply(server, client, opcode, true, ok);
+        return NULL;
+    }
+    Session *session = NULL, *available = NULL;
+    for (int i = 0; i < server->config.max_players; ++i) {
+        Session *candidate = &server->sessions[i];
+        if (!candidate->user && !available) available = candidate;
+        if (candidate->user == user) session = candidate;
+    }
+    bool reconnect = session != NULL;
+    if (session && session->state == SESSION_ONLINE)
+        return busy;
+    if (!session) {
+        if (!available) return "SERVER_FULL";
+        session = available;
+        *session = (Session){.user = user};
+        user->registration_expires = 0;
+    }
+    session->state = SESSION_ONLINE;
+    session->connection = client;
+    session->last_seen = server->now;
+    session->disconnected_at = 0;
+    client->session = session;
+    server_reply(server, client, opcode, true, ok);
+    if (session->pending_end[0]) {
+        server_send(server, client, OP_GAME, "%s", session->pending_end);
+        session->pending_end[0] = '\0';
+    }
+    Room *room = session->room;
+    if (room && room->game.paused && session_online(room->players[0]) && session_online(room->players[1])) {
+        room->turn_deadline = server->now + room->turn_remaining;
+        game_resume(&room->game);
+    }
+    room_send_state(server, session);
+    if (reconnect) {
+        if (room) {
+            Session *opponent = room->players[room->players[0] == session ? 1 : 0];
+            if (session_online(opponent))
+                server_reply(server, opponent->connection, OP_GAME, true, "OPP_BACK");
+            room_restore(server, session);
+            room_send_timer(server, opponent);
+        }
+        server->menu_dirty = true;
+    }
+    logger_event(reconnect ? "RECONNECTED" : guest ? "GUEST_JOIN" : "LOGIN",
+                 user->login, room ? room->name : NULL);
     return NULL;
 }
 
@@ -40,49 +99,39 @@ static const char *login_user(Server *server, Connection *client, Field *fields,
             user = &server->users[i];
             break;
         }
-    if (!user) return "USER_NOT_FOUND";
+    if (!user || user->guest) return "USER_NOT_FOUND";
     if (!field_equal(fields[1], user->password)) return "INVALID_CREDENTIALS";
-    if (client->session) {
-        if (client->session->user != user) return "USER_HAS_ALREADY_LOGGED_IN_VIA_ANOTHER_CLIENT";
-        server_reply(server, client, 1, true, "LOGIN_OK");
-        return NULL;
+    return attach_session(server, client, user, OP_LOGIN);
+}
+
+static const char *join_guest(Server *server, Connection *client, Field *fields, size_t count) {
+    if (count != 2 || !field_valid(fields[0], 32) || fields[1].size != 64)
+        return "INVALID_MESSAGE_FORMAT";
+    for (size_t i = 0; i < fields[1].size; ++i) {
+        char ch = fields[1].data[i];
+        if (!((ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f')))
+            return "INVALID_MESSAGE_FORMAT";
     }
-    Session *session = NULL, *available = NULL;
-    for (int i = 0; i < server->config.max_players; ++i) {
-        Session *candidate = &server->sessions[i];
-        if (!candidate->user && !available) available = candidate;
-        if (candidate->user == user) session = candidate;
-    }
-    bool reconnect = session != NULL;
-    if (session && session->state == SESSION_ONLINE)
-        return "USER_HAS_ALREADY_LOGGED_IN_VIA_ANOTHER_CLIENT";
-    if (!session) {
-        if (!available) return "SERVER_FULL";
-        session = available;
-        *session = (Session){.user = user};
-        user->registration_expires = 0;
-    }
-    session->state = SESSION_ONLINE;
-    session->connection = client;
-    session->last_seen = server->now;
-    session->disconnected_at = 0;
-    client->session = session;
-    server_reply(server, client, 1, true, "LOGIN_OK");
-    Room *room = session->room;
-    if (room && session_online(room->players[0]) && session_online(room->players[1]))
-        game_resume(&room->game);
-    room_send_state(server, session);
-    if (reconnect) {
-        if (room) {
-            Session *opponent = room->players[room->players[0] == session ? 1 : 0];
-            if (session_online(opponent))
-                server_reply(server, opponent->connection, 5, true, "OPP_BACK");
-            room_restore(server, session);
+    server_timeouts(server);
+    if (client->remove) return NULL;
+    User *available = NULL;
+    for (size_t i = 0; i < server->user_capacity; ++i) {
+        User *user = &server->users[i];
+        if (!user->used) { if (!available) available = user; }
+        else if (field_equal(fields[0], user->login)) {
+            if (!user->guest || !field_equal(fields[1], user->password)) return "NAME_IN_USE";
+            return attach_session(server, client, user, OP_GUEST);
         }
-        server->menu_dirty = true;
     }
-    logger_event(reconnect ? "RECONNECTED" : "LOGIN", user->login, room ? room->name : NULL);
-    return NULL;
+    if (client->session) return "SESSION_IN_USE";
+    if (!available) return "SERVER_FULL";
+    *available = (User){.used = true, .guest = true};
+    field_copy(fields[0], available->login, sizeof(available->login));
+    field_copy(fields[0], available->name, sizeof(available->name));
+    field_copy(fields[1], available->password, sizeof(available->password));
+    const char *error = attach_session(server, client, available, OP_GUEST);
+    if (error) *available = (User){0}; /* A full server must not reserve a name. */
+    return error;
 }
 
 static const char *change_room(Server *server, Connection *client, int opcode, Field *fields, size_t count) {
@@ -93,22 +142,22 @@ static const char *change_room(Server *server, Connection *client, int opcode, F
         if (field_equal(fields[0], server->rooms[i].name)) room = &server->rooms[i];
     if (!room) return "LOBBY_NOT_FOUND";
     Session *session = client->session;
-    if (opcode == 3) {
+    if (opcode == OP_JOIN) {
         if (session->room) return "YOU_ARE_ALREADY_IN_ANOTHER_LOBBY";
         int slot = room->players[0] ? 1 : 0;
         if (room->players[slot]) return "LOBBY_IS_FULL";
         room->players[slot] = session;
         room->ready[slot] = false;
         session->room = room;
-        server_reply(server, client, 3, true, "JOIN_OK");
+        server_reply(server, client, OP_JOIN, true, "JOIN_OK");
         for (int i = 0; i < 2; ++i) room_send_state(server, room->players[i]);
     } else {
         if (session->room != room) return "USER_NOT_IN_LOBBY";
         room_depart(server, session, false);
-        server_reply(server, client, 4, true, "LEAVE_OK");
+        server_reply(server, client, OP_LEAVE, true, "LEAVE_OK");
     }
     server->menu_dirty = true;
-    logger_event(opcode == 3 ? "JOIN" : "LEAVE", session->user->login, room->name);
+    logger_event(opcode == OP_JOIN ? "JOIN" : "LEAVE", session->user->login, room->name);
     return NULL;
 }
 
@@ -124,7 +173,7 @@ static const char *ready(Server *server, Connection *client, size_t count) {
     if (changed) room_send_state(server, room->players[1 - self]);
     /* Keep diagnostic traffic on the isolated writer, including repeated READY. */
     logger_event("READY", session->user->login, room->name);
-    server_reply(server, client, 5, true, "READY_OK");
+    server_reply(server, client, OP_GAME, true, "READY_OK");
     return NULL;
 }
 
@@ -158,19 +207,23 @@ static const char *move(Server *server, Connection *client, Field *fields, size_
         room_reset(server, room);
     } else {
         game_switch_turn(&room->game);
+        room->turn_deadline = server->now + TURN_SECONDS;
+        room->turn_remaining = TURN_SECONDS;
         snprintf(payload, sizeof(payload), "TURN;%c", room->game.turn);
         room_broadcast(server, room, payload);
+        for (int i = 0; i < 2; ++i) room_send_timer(server, room->players[i]);
     }
-    server_reply(server, client, 5, true, "MOVE_OK");
+    server_reply(server, client, OP_GAME, true, "MOVE_OK");
     return NULL;
 }
 
 const char *command_process(Server *server, Connection *client, int opcode,
                             const char *payload, size_t length) {
+    if (session_online(client->session)) room_check_timeout(server, client->session->room);
     for (size_t i = 0; i < length; ++i)
         if ((unsigned char)payload[i] < 32 || (unsigned char)payload[i] == 127)
             return "INVALID_MESSAGE_FORMAT";
-    if (opcode >= 2 && opcode <= 4 && !connection_allow_lobby_action(client, server->now))
+    if (opcode >= OP_LIST && opcode <= OP_LEAVE && !connection_allow_lobby_action(client, server->now))
         return "RATE_LIMITED";
     Field fields[4];
     size_t count = protocol_split(payload, length, fields, 4);
@@ -182,22 +235,23 @@ const char *command_process(Server *server, Connection *client, int opcode,
         fields[0] = (Field){payload, first};
     }
     switch (opcode) {
-    case 0: return register_user(server, client, fields, count);
-    case 1: return login_user(server, client, fields, count);
-    case 2:
+    case OP_REGISTER: return register_user(server, client, fields, count);
+    case OP_LOGIN: return login_user(server, client, fields, count);
+    case OP_GUEST: return join_guest(server, client, fields, count);
+    case OP_LIST:
         if (length != 0) return "INVALID_MESSAGE_FORMAT";
         if (!session_online(client->session)) return "UNAUTHORIZED";
         server_send_menu(server, client, false);
         return NULL;
-    case 3: case 4: return change_room(server, client, opcode, fields, count);
-    case 5:
+    case OP_JOIN: case OP_LEAVE: return change_room(server, client, opcode, fields, count);
+    case OP_GAME:
         if (!session_online(client->session)) return "UNAUTHORIZED";
         if (field_equal(fields[0], "READY")) return ready(server, client, count);
         if (field_equal(fields[0], "MOVE")) return move(server, client, fields, count);
         return "UNKNOWN_GAME_SUBTYPE";
-    case 6:
+    case OP_PING:
         if (length != 4 || memcmp(payload, "PING", 4) != 0) return "INVALID_PING_FORMAT";
-        server_reply(server, client, 6, true, "PONG");
+        server_reply(server, client, OP_PING, true, "PONG");
         return NULL;
     default: return "UNKNOWN_OPCODE";
     }
