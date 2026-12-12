@@ -230,10 +230,31 @@ def log_rotates_at_size_limit():
         assert rotated.rstrip().endswith("Server stopped"), rotated
 
 
+def log_rotation_failure_preserves_existing_log():
+    with tempfile.TemporaryDirectory(prefix="ttt-logger-rotate-fail-") as temp:
+        root = pathlib.Path(temp)
+        log_path = root / "server.log"
+        # Blocking directory forces rename("server.log", "server.log.1") to fail (EISDIR).
+        (root / "server.log.1").mkdir()
+        seed_size = 2 * 1024 * 1024 - 8
+        log_path.write_bytes(b"X" * seed_size)
+        with running_server(root, stdout=subprocess.DEVNULL) as (process, peer):
+            peer.request("06", "PING", "1;PONG")
+            process.terminate()
+            process.wait(timeout=3)
+            assert process.returncode == 0, process.returncode
+        data = log_path.read_bytes()
+        assert len(data) > seed_size, f"existing log was truncated on rename failure ({len(data)} bytes)"
+        assert data.startswith(b"X" * 64)
+        tail = data[seed_size:].decode("utf-8")
+        assert "Server started on 127.0.0.1:" in tail, tail
+        assert tail.rstrip().endswith("Server stopped"), tail
+
+
 if __name__ == "__main__":
     for check in (undrained_console, blocked_log_file, parent_kill_removes_writer,
                   dead_writer_does_not_kill_server, terminal_interrupt_keeps_final_records,
                   stop_by_name_keeps_final_records, player_and_game_events,
-                  log_rotates_at_size_limit):
+                  log_rotates_at_size_limit, log_rotation_failure_preserves_existing_log):
         check()
         print("PASS", check.__name__, flush=True)

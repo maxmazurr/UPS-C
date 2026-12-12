@@ -96,11 +96,15 @@ static void logger_child(int read_fd, pid_t expected_parent)
                     if (file_fd >= 0) {
                         if (regular_file && file_bytes > 0 &&
                             file_bytes + (uint64_t)line_size > (uint64_t)LOG_MAX_BYTES) {
-                            close(file_fd);
-                            (void)rename("server.log", "server.log.1");
-                            file_fd = open("server.log", O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0666);
-                            regular_file = file_fd >= 0 && fstat(file_fd, &st) == 0 && S_ISREG(st.st_mode);
-                            file_bytes = 0;
+                            if (rename("server.log", "server.log.1") == 0) {
+                                close(file_fd);
+                                file_fd = open("server.log", O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0666);
+                                regular_file = file_fd >= 0 && fstat(file_fd, &st) == 0 && S_ISREG(st.st_mode);
+                                file_bytes = regular_file && st.st_size > 0 ? (uint64_t)st.st_size : 0;
+                            } else {
+                                /* Keep appending to the open log rather than truncating it. */
+                                regular_file = false;
+                            }
                         }
                         if (file_fd >= 0 && write_all(file_fd, line, line_size)) {
                             file_bytes += (uint64_t)line_size;

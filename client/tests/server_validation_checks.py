@@ -109,6 +109,10 @@ class ServerValidationChecks(unittest.TestCase):
                     self.assertIn("Connection closed", visible.cget("text"))
                     self.assertNotEqual(app.game.room_name, "Lobby2", "processed event after rejection")
                     self.assertIn("protocol_disconnect", log.read_text(encoding="utf-8"))
+                    if app.page == "rooms":
+                        self.assertEqual(app.menu_nav_button.winfo_manager(), "grid")
+                        self.assertEqual(app.reconnect_button.winfo_manager(), "grid")
+                        self.assertEqual(app.reconnect_button.cget("state"), "normal")
                 else:
                     self.assertTrue(worker.connected, app.notice)
                     self.assertTrue(app.game.can_move(5, 5))

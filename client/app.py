@@ -155,7 +155,7 @@ class TicTacToeApp(ctk.CTk):
                                               text_color=MUTED,
                                               font=ctk.CTkFont(family=hand_family(), size=BODY_SIZE))
         self.connection_label.grid(row=0, column=2, sticky="w", padx=(4, 20), pady=(8, 14))
-        self.reconnect_button = PaperButton(header, text="Reconnect", width=154, command=self._reconnect,
+        self.reconnect_button = PaperButton(header, text="Reconnect", width=126, command=self._reconnect,
                                             state="disabled")
         self.disconnect_button = PaperButton(header, text="Disconnect", width=112, command=self._disconnect)
         self.change_button = PaperButton(header, text="Change name", width=140, command=self._change_name)
@@ -218,18 +218,19 @@ class TicTacToeApp(ctk.CTk):
                        self.disconnect_button, self.change_button):
             button.grid_remove()
         online = self.client is not None and self.client.connected
-        if self.connection_state != "manual" or recovering:
-            self.menu_nav_button.configure(emphasis=self.page == "menu")
+        manual_reconnect = self.connection_state == "manual" and not recovering and self.page != "login"
+        self.menu_nav_button.configure(emphasis=self.page == "menu")
+        self.menu_nav_button.grid(row=0, column=2, padx=(0, 8))
+        if manual_reconnect:
+            self.reconnect_button.configure(state="normal")
+            self.reconnect_button.grid(row=0, column=3, padx=(0, 8))
+        else:
             self.rooms_nav_button.configure(text="Game" if self.current_room else "Rooms",
                                             state="normal" if online else "disabled",
                                             emphasis=self.page in ("rooms", "game"))
-            self.menu_nav_button.grid(row=0, column=2, padx=(0, 8))
             self.rooms_nav_button.grid(row=0, column=3, padx=(0, 8))
         if self.client is None and self._pending_connect is None:
             return
-        if self.connection_state == "manual" and not recovering and self.page != "login":
-            self.reconnect_button.configure(state="normal")
-            self.reconnect_button.grid(row=0, column=2, padx=(0, 8))
         self.disconnect_button.grid(row=0, column=4, padx=(0, 8))
         self.change_button.grid(row=0, column=5)
 
@@ -1043,10 +1044,16 @@ class TicTacToeApp(ctk.CTk):
                     return
                 self.game.apply(event)
                 if not data.get("success"):
-                    self.notice = message
+                    stale_leave = (message == "USER_NOT_IN_LOBBY"
+                                   and self.pending_action == "leave"
+                                   and self.game.room_id == -1)
+                    if not stale_leave:
+                        self.notice = message
                     self.pending_action = None
                     if self.pending_join is not None:
                         self.pending_join = None
+                    if stale_leave and self.page == "rooms":
+                        self._request_rooms()
                 elif message == "JOIN_OK" and self.pending_join:
                     joined = self.pending_join
                     self.game.enter_room(joined)
@@ -1077,12 +1084,15 @@ class TicTacToeApp(ctk.CTk):
                         self.current_room = str(data["room_name"])
                         if self.pending_join is None:
                             self._show_game()
-                    elif self.pending_action != "leave":
+                    else:
+                        leaving = self.pending_action == "leave"
                         lost_session = self._resume_room is not None and not self.game.result
                         self.current_room = None
                         self._resume_room = None
-                        self.pending_action = self.pending_join = None
-                        self.notice = (SESSION_LOST_NOTICE if lost_session else self._result_text() or self.notice)
+                        self.pending_join = None
+                        if not leaving:
+                            self.pending_action = None
+                            self.notice = (SESSION_LOST_NOTICE if lost_session else self._result_text() or self.notice)
                         if self._result_board is None:
                             if self.page != "menu":
                                 self._show_rooms()

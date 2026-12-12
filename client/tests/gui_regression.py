@@ -287,6 +287,62 @@ class GuiTests(unittest.TestCase):
                     worker.join(2)
                     self.assertFalse(worker.is_alive())
 
+    def test_protocol_disconnect_in_rooms_keeps_menu_and_reconnect_controls(self):
+        app = self.app
+        app.geometry("900x690")
+        app.client = ConnectedClient()
+        app.rooms = (Room(0, "Lobby1", (), 0, 2, False),)
+        app._handle_status({"state": "connected"})
+        app._show_rooms()
+        app.update()
+        app._handle_frame(ServerEvent("update", 5, {"row": 0, "column": 0, "symbol": "X"}))
+        app.update()
+        self.assertIsNone(app.client)
+        self.assertEqual(app.connection_state, "manual")
+        self.assertEqual(app.page, "rooms")
+        self.assertTrue(app.menu_nav_button.winfo_ismapped())
+        self.assertTrue(app.reconnect_button.winfo_ismapped())
+        self.assertEqual(app.reconnect_button.cget("state"), "normal")
+        for widget in (app.connection_indicator, app.menu_nav_button, app.reconnect_button):
+            self.assertLessEqual(widget.winfo_rootx() + widget.winfo_width(),
+                                 app.winfo_rootx() + app.winfo_width())
+        app.menu_nav_button.invoke()
+        app.update()
+        self.assertEqual(app.page, "menu")
+        self.assertTrue(app.reconnect_button.winfo_ismapped())
+
+    def test_simultaneous_leave_clears_room_and_returns_to_rooms(self):
+        app = self.app
+        app.client = ConnectedClient()
+        app.client.leave_room = lambda name: True
+        app.rooms = (Room(0, "Lobby1", (), 0, 2, False),)
+        app._handle_status({"state": "connected"})
+        app._handle_frame(self.room_state(True))
+        app._handle_frame(ServerEvent("start", 5, {"symbol": "O"}))
+        app._handle_frame(ServerEvent("turn", 5, {"symbol": "X"}))
+        app.update()
+        app._leave()
+        self.assertEqual(app.pending_action, "leave")
+        # Opponent's LEAVE wins the race: server sends forfeit END, GENERAL STATE, then USER_NOT_IN_LOBBY.
+        app._handle_frame(ServerEvent("ack", 5, {"success": True, "message": "OPP_DISCONNECTED"}))
+        app._handle_frame(ServerEvent("end", 5, {"result": "WIN", "symbol": "O"}))
+        app._handle_frame(ServerEvent("state", 5, {
+            "room_id": -1, "room_name": "GENERAL", "self_ready": False,
+            "opponent_login": "", "opponent_ready": False,
+            "opponent_status": "NONE", "phase": "WAITING",
+        }))
+        app._handle_frame(ServerEvent("ack", 4, {"success": False, "message": "USER_NOT_IN_LOBBY"}))
+        app.update()
+        self.assertIsNone(app.current_room)
+        self.assertEqual(app.game.room_id, -1)
+        self.assertIsNone(app.pending_action)
+        self.assertEqual(app.rooms_nav_button.cget("text"), "Rooms")
+        self.assertNotEqual(app.notice, "USER_NOT_IN_LOBBY")
+        app._finish_result_view()
+        app.update()
+        self.assertEqual(app.page, "rooms")
+        self.assertEqual(app._room_rows["Lobby1"][2].cget("state"), "normal")
+
 
 if __name__ == "__main__":
     unittest.main()
