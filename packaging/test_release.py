@@ -20,7 +20,8 @@ class ReleaseTests(unittest.TestCase):
             linux = root / 'TicTacToe-Linux-test-build.tar.gz'
             windows = root / 'TicTacToe-Windows-test-build.zip'
             # The client is built with make, the server (Linux only) with CMake.
-            required = {'TicTacToe/client/app.py', 'TicTacToe/client/session.py',
+            required = {'TicTacToe/Makefile', 'TicTacToe/Dokumentace.pdf',
+                        'TicTacToe/client/app.py', 'TicTacToe/client/session.py',
                         'TicTacToe/client/assets/paper/texture.png',
                         'TicTacToe/client/requirements.txt', 'TicTacToe/client/Makefile',
                         'TicTacToe/START-HERE.md'}
@@ -32,6 +33,7 @@ class ReleaseTests(unittest.TestCase):
                 script = archive.getmember('TicTacToe/install-linux.sh')
                 self.assertTrue(script.mode & 0o111)
                 self.assertNotIn(b'\r', archive.extractfile(script).read())
+                self.assertNotIn(b'\r', archive.extractfile('TicTacToe/Makefile').read())
                 self.assertNotIn(b'\r', archive.extractfile('TicTacToe/client/Makefile').read())
                 self.assertFalse(any(m.issym() or m.islnk() for m in archive.getmembers()))
             with zipfile.ZipFile(windows) as archive:

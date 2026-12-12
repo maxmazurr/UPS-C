@@ -586,6 +586,18 @@ Při jakékoli chybě konfigurace (neexistující soubor, chybějící povinný 
 \clearpage
 \section{Postup překladu, spuštění a testování}
 
+Pro rychlý a jednotný překlad obou částí projektu slouží kořenový \code{Makefile} (GNU Make nad \code{CMake} a \code{client/Makefile}):
+
+\begin{lstlisting}[caption={Jednotné cíle kořenového souboru \code{Makefile}.}]
+make                                 # překlad serveru (Linux) a klienta
+make run-server                      # spuštění serveru s server/config.txt
+make run-server CONFIG=/tmp/alt.conf # spuštění s vlastní konfigurací
+make run-client                      # spuštění grafického klienta
+make test                            # rychlé testy serveru, klienta a integrace
+make test-all                        # úplné testy včetně 120s časovačů
+make clean                           # úklid server/build a client/.venv
+\end{lstlisting}
+
 \subsection{Překlad a spuštění serveru (GNU/Linux)}
 Server se překládá standardně pomocí \code{cmake} a generovaného \code{Makefile} (GNU Make):
 
@@ -627,7 +639,7 @@ Na systémech MS Windows bez nainstalovaného GNU Make lze spustit přiložený 
 \subsection{Doporučení pro obhajobu v laboratoři UC-326}
 Při předvádění v laboratoři UC-326 (server na PC s GNU/Linux, jeden klient na GNU/Linux a druhý klient na MS Windows) je vhodné dodržet následující postup doporučený zadáním předmětu:
 \begin{itemize}
-  \item \textbf{Práce mimo kvótu AFS:} na linuxovém počítači rozbalte archiv a sestavujte jak server, tak klientské \code{.venv} v lokálním adresáři \code{/tmp} (např. \code{/tmp/ups-tictactoe}), aby nedošlo k vyčerpání diskového prostoru v domovském adresáři AFS.
+  \item \textbf{Práce mimo kvótu AFS:} na linuxovém počítači rozbalte distribuční archiv do lokálního adresáře \code{/tmp/ups} (mimo domovský adresář AFS) a v podadresáři \code{TicTacToe} sestavte server i klientské \code{.venv} jediným příkazem \code{make}. Hotová dokumentace \code{Dokumentace.pdf} je přiložena v kořeni obou archivů.
   \item \textbf{Konfigurace síťového rozhraní:} v \code{config.txt} ponechte \code{ip=0.0.0.0} (nebo konkrétní IPv4 adresu laboratorního PC) a ověřte zvolený TCP port (např. \code{5000} nebo \code{10000}).
   \item \textbf{Ověření odolnosti a výpadků:} pro simulaci síťového výpadku mezi stanicemi lze na linuxovém stroji použít pravidla \code{iptables} ve variantě \code{DROP} (tiché zahazování paketů -- vyvolá 15s klientský a 30s serverový timeout) i \code{REJECT} (okamžité odmítnutí) a pro testování nevalidních dat přesměrování \code{cat /dev/urandom | nc <ip> <port>}.
 \end{itemize}

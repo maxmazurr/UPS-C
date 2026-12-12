@@ -13,7 +13,7 @@ ROOT = Path(__file__).resolve().parents[1]
 
 def collect():
     files = {}
-    names = ['README.md', 'Play-Windows.bat', 'Preview-Windows.bat', 'install-linux.sh',
+    names = ['README.md', 'Makefile', 'Play-Windows.bat', 'Preview-Windows.bat', 'install-linux.sh',
              'client/Makefile', 'server/config.txt', 'server/CMakeLists.txt', 'server/PROTOCOL.md']
     for folder, suffixes in (
         ('client', {'.py', '.bat', '.txt'}),
@@ -41,6 +41,9 @@ def collect():
     files['START-HERE.md'] = (ROOT / 'docs/lan-testing.md').read_bytes()
     # The distributed entry guide must not link to developer-only source notes.
     files['README.md'] = files['START-HERE.md']
+    doc_pdf = ROOT / 'docs/dokumentace/Dokumentace.pdf'
+    if doc_pdf.is_file():
+        files['Dokumentace.pdf'] = doc_pdf.read_bytes()
     return files
 
 

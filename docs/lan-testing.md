@@ -30,33 +30,41 @@ Ethernet. Гостевой Wi-Fi может запрещать связь меж
 
 По заданию сервер работает на ПК с GNU/Linux, один клиент — на этом же Linux-ПК,
 второй — на ПК с Windows. Задание требует собирать стандартными инструментами
-(make, CMake…), а не скриптом, поэтому на защите не используйте `install-linux.sh`.
-Нужны CMake 3.16+, компилятор C, GNU make и Python 3.10+ с Tk
-(Ubuntu/Debian: `build-essential cmake python3-venv python3-tk`). Первый `make`
-клиента скачивает CustomTkinter и Pillow, то есть нужен интернет.
+(GNU make, CMake), а не shell-скриптом, поэтому на защите используйте корневой
+`Makefile` и не запускайте `install-linux.sh`. Нужны CMake 3.16+, компилятор C,
+GNU make и Python 3.10+ с Tk (Ubuntu/Debian:
+`build-essential cmake python3-venv python3-tk`). Первый `make` скачивает
+CustomTkinter и Pillow в локальное `.venv`, то есть нужен доступ в интернет.
+В корне обоих архивов также лежит готовая документация `Dokumentace.pdf`.
 
-**Linux-ПК** — распакуйте `TicTacToe-Linux-*.tar.gz`, затем в папке `TicTacToe`:
+**Linux-ПК** — распакуйте `TicTacToe-Linux-*.tar.gz` в `/tmp/ups` (вне квоты AFS),
+затем в папке `/tmp/ups/TicTacToe`:
 
 ```sh
-cmake -S server -B server/build -DCMAKE_BUILD_TYPE=Release
-make -C server/build                   # сборка сервера
-make -C client                         # сборка клиента (своё .venv, библиотеки, проверка)
-hostname -I                            # адрес этого ПК в сети — его вводят на Windows
-cd server && ./build/TicTacToeServer   # сервер; настройки в server/config.txt
+mkdir -p /tmp/ups && tar -xzf TicTacToe-Linux-*.tar.gz -C /tmp/ups
+cd /tmp/ups/TicTacToe
+make                 # сборка C11-сервера (CMake Release) и клиента (.venv + проверка)
+hostname -I          # адрес этого ПК в сети — его вводят на Windows
+make run-server      # сервер; настройки по умолчанию в server/config.txt
 ```
 
-Во втором терминале: `make -C client run`. В клиенте **Play → Server settings**:
-адрес `127.0.0.1`, порт из config.txt (по умолчанию `5000`).
+Во втором терминале в той же папке: `make run-client`. В клиенте **Play → Server settings**:
+адрес `127.0.0.1`, порт из `server/config.txt` (по умолчанию `5000`).
+Чтобы быстро прогнать все автоматические проверки на целевой машине перед показом:
+`make test` (быстрая проверка ~10 с: 15 серверных CTest + 48 unit-тестов клиента +
+интеграционная партия) или `make test-all` (включая реальные 120-секундные таймеры).
 
-**Windows-ПК** — распакуйте `TicTacToe-Windows-*.zip`. Если есть GNU make:
-`make -C client`, затем `make -C client run`; иначе `Play-Windows.bat`.
-В **Server settings** адрес Linux-ПК (из `hostname -I`) и тот же порт.
+**Windows-ПК** — распакуйте `TicTacToe-Windows-*.zip` (например, в `C:\Temp\TicTacToe`,
+не запускайте файлы прямо внутри ZIP). Запустите **Play-Windows.bat** (либо, если
+есть GNU make: `make`, затем `make run-client`). В **Server settings** укажите
+адрес Linux-ПК (из `hostname -I`) и тот же порт.
 
 **Что показать по пунктам задания**
 
-1. *Сборка* — команды выше; ошибки и предупреждения компилятора отсутствуют.
+1. *Сборка* — `make` (внутри вызывает `cmake` + `make -C server/build` и `make -C client`);
+   ошибки и предупреждения компилятора отсутствуют.
 2. *Разные параметры* — остановите сервер (Ctrl+C) и запустите с другим файлом
-   настроек, например `./build/TicTacToeServer /tmp/lab.conf` с
+   настроек, например `make run-server CONFIG=/tmp/ups/lab.conf` с
    `ip=0.0.0.0`, `port=6000`, `lobbies_count=2`, `max_players=4`. Клиенты вводят
    новый порт, в списке две комнаты. Ошибки запуска называют причину
    (нет файла, значение вне пределов, порт занят).
