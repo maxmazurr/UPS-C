@@ -3,6 +3,8 @@
 #include <limits.h>
 #include <string.h>
 
+/* Check "HHTTT", a two-digit opcode and a four-digit length. Available bytes are
+ * checked at once, so random data is rejected before a whole header arrives. */
 int protocol_header(const char *data, size_t size, int *opcode,
                     size_t *payload_size) {
     if ((!data && size) || !opcode || !payload_size) return -1;
@@ -27,6 +29,8 @@ int protocol_header(const char *data, size_t size, int *opcode,
     return 1;
 }
 
+/* Write the header, the payload and the final
+ * LF, which the length field does not count. */
 size_t protocol_encode(char *dest, size_t capacity, int opcode,
                        const char *payload, size_t length) {
     if (!dest || opcode < 0 || opcode > 99 || length > PROTOCOL_MAX_PAYLOAD ||
@@ -48,6 +52,7 @@ size_t protocol_encode(char *dest, size_t capacity, int opcode,
     return frame_size;
 }
 
+/* Cut the payload at every ';' into fields that point into the original data. */
 size_t protocol_split(const char *data, size_t length, Field *fields,
                       size_t capacity) {
     if ((!data && length) || !fields || !capacity) return SIZE_MAX;
@@ -64,11 +69,14 @@ size_t protocol_split(const char *data, size_t length, Field *fields,
     return count;
 }
 
+/* Compare a field, which has no terminating NUL, with a C string. */
 bool field_equal(Field f, const char *text) {
     return text && (f.data || !f.size) && strlen(text) == f.size &&
         (!f.size || memcmp(f.data, text, f.size) == 0);
 }
 
+/* Check a name, password or room sent by the client: printable
+ * ASCII of limited length, without separators and edge spaces. */
 bool field_valid(Field f, size_t limit) {
     if (!f.data || !f.size || f.size > limit ||
         f.data[0] == ' ' || f.data[f.size - 1] == ' ') return false;
@@ -80,6 +88,7 @@ bool field_valid(Field f, size_t limit) {
     return true;
 }
 
+/* Copy a field into a fixed-size array and terminate it. */
 bool field_copy(Field f, char *dest, size_t cap) {
     if (!dest || (!f.data && f.size) || f.size >= cap ||
         (f.size && memchr(f.data, '\0', f.size))) return false;
@@ -88,6 +97,8 @@ bool field_copy(Field f, char *dest, size_t cap) {
     return true;
 }
 
+/* Strict decimal number: unlike atoi it rejects
+ * spaces, '+', trailing text and overflow. */
 bool field_int(Field f, int *out) {
     if (!out || !f.data || !f.size) return false;
     const bool negative = f.data[0] == '-';

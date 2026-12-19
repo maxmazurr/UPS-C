@@ -78,6 +78,7 @@ void server_reply(Server *server, Connection *client, int opcode, bool ok, const
 void room_broadcast(Server *server, Room *room, const char *payload);
 void room_send_state(Server *server, Session *session);
 void room_restore(Server *server, Session *session);
+void room_begin_turn(Server *server, Room *room);
 void room_send_timer(Server *server, Session *session);
 void room_check_timeout(Server *server, Room *room);
 void room_reset(Server *server, Room *room);

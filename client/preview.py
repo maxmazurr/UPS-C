@@ -19,11 +19,15 @@ class PreviewConnection:
     running = False
 
     def close(self):
+        """Pretend to be offline."""
         self.connected = False
 
 
 class PaperPreview(TicTacToeApp):
+    """Local drawing demo: two players take turns in one window, without a server."""
+
     def __init__(self, start_page="menu"):
+        """Build the normal client and replace its network actions with local ones."""
         super().__init__()
         self.title("Tic Tac Toe · drawing demo")
         if self._network_timer is not None:
@@ -50,6 +54,7 @@ class PaperPreview(TicTacToeApp):
             self._preview_menu()
 
     def _header_actions(self):
+        """Show tabs for the three demo pages instead of the connection buttons."""
         if not getattr(self, "_is_preview", False):
             return super()._header_actions()
         self._compact_connection_header()
@@ -62,10 +67,12 @@ class PaperPreview(TicTacToeApp):
                 button.configure(emphasis=name == active)
 
     def _build_preview_menu(self):
+        """Connect the menu buttons to the local game."""
         self.menu_play_button.configure(command=self.new_sheet)
         self.menu_rooms_button.configure(text="Browse rooms", command=self._preview_rooms)
 
     def _preview_menu(self):
+        """Open the menu."""
         self._clear_body()
         self.page = "menu"
         self.menu_card.place(relx=0.5, rely=0.44, anchor="center")
@@ -73,11 +80,13 @@ class PaperPreview(TicTacToeApp):
         self.menu_play_button.focus_set()
 
     def _preview_play(self):
+        """Open the local game."""
         self.notice = "Select New game to play again." if self.game.result else ""
         self._show_game()
         self.ready_button.focus_set()
 
     def _preview_rooms(self):
+        """Open the room list with three sample rooms."""
         self.rooms = (Room(0, "Quiet corner", ("Jamie",), 1, 2, False),
                       Room(1, "Fresh page", (), 0, 2, False),
                       Room(2, "Lunch break", ("Alex", "Sam"), 2, 2, True))
@@ -85,15 +94,18 @@ class PaperPreview(TicTacToeApp):
         self._show_rooms()
 
     def _request_rooms(self):
+        """Show the sample rooms again."""
         if getattr(self, "_is_preview", False):
             self._preview_rooms()
 
     def _join(self, name):
+        """Start a local game named after the chosen room."""
         self.new_sheet()
         self.game.room_name = self.current_room = name
         self._update_game()
 
     def new_sheet(self, examples=False):
+        """Start a local game, optionally with a few marks already placed."""
         self._cancel_result_view()
         self.canvas.pause()
         self.game = GameState()
@@ -113,6 +125,7 @@ class PaperPreview(TicTacToeApp):
         self._show_game()
 
     def _update_game(self):
+        """Replace the online texts and buttons with local ones."""
         super()._update_game()
         if self.page != "game" or self._result_board is not None:
             return
@@ -131,10 +144,12 @@ class PaperPreview(TicTacToeApp):
         self.game_notice.configure(text_color=MUTED)
 
     def _board_hover(self, event):
+        """Preview the mark of the player on turn."""
         key = self.canvas.cell_at(event.x, event.y)
         self.canvas.preview(key, self.game.symbol) if key and self.game.can_move(*key) else self.canvas.preview(None)
 
     def _board_click(self, event):
+        """Place a mark, look for a win or a draw and switch the player."""
         key = self.canvas.cell_at(event.x, event.y)
         if key is None or not self.game.can_move(*key):
             return
@@ -168,6 +183,7 @@ class InterfaceDemo(PaperPreview):
     """Exercise the real screens with in-memory sample data, never a server."""
 
     def __init__(self):
+        """Add a bar with buttons for results and connection states."""
         super().__init__()
         self.title("Tic Tac Toe · UI demo")
         self.settings.update(name="Alex", host="127.0.0.1", port="5000")
@@ -209,6 +225,7 @@ class InterfaceDemo(PaperPreview):
         self._demo_status("connected")
 
     def _header_actions(self):
+        """Add Reconnect or Disconnect according to the simulated state."""
         super()._header_actions()
         if not hasattr(self, "demo_buttons"):
             return
@@ -219,6 +236,7 @@ class InterfaceDemo(PaperPreview):
             self.disconnect_button.grid(row=0, column=5, padx=(0, 12))
 
     def _demo_status(self, state):
+        """Simulate a connection state."""
         self.client.connected = state == "connected"
         self.connection_state = state
         self.notice = "Reconnection timed out. Press Reconnect to try again." if state == "manual" else ""
@@ -233,6 +251,7 @@ class InterfaceDemo(PaperPreview):
         self.menu_rooms_button.configure(state="normal")
 
     def _demo_login(self, *, expanded=False):
+        """Show the login form as if offline."""
         self._demo_status("disconnected")
         self.notice = ""
         self._show_login()
@@ -240,6 +259,7 @@ class InterfaceDemo(PaperPreview):
             self._toggle_connection()
 
     def _demo_connect(self):
+        """Check the form like the real client, then show the sample rooms."""
         if not self._read_form():
             return
         try:
@@ -253,10 +273,12 @@ class InterfaceDemo(PaperPreview):
         self._demo_rooms()
 
     def _demo_rooms(self):
+        """Show the room list as if online."""
         self._demo_status("connected")
         self._preview_rooms()
 
     def _join(self, name):
+        """Enter a sample room where the opponent is already ready."""
         self._cancel_result_view()
         self.game = GameState()
         self.game.enter_room(name)
@@ -270,6 +292,7 @@ class InterfaceDemo(PaperPreview):
         self.ready_button.focus_set()
 
     def _demo_start(self):
+        """Start a game against a sample opponent."""
         room = self.current_room or "Practice"
         self.new_sheet()
         self.game.room_name = self.current_room = room
@@ -277,12 +300,14 @@ class InterfaceDemo(PaperPreview):
         self._demo_status("connected")
 
     def _update_game(self):
+        """Use the online texts in a waiting or paused game, otherwise the local ones."""
         if self.game.phase in ("WAITING", "PAUSED"):
             TicTacToeApp._update_game(self)
         else:
             super()._update_game()
 
     def _demo_result(self, winner):
+        """Fill the board with a finished game and show the result."""
         self._demo_start()
         if winner is None:
             self.game.board = [["X" if (row + column // 2) % 2 == 0 else "O"

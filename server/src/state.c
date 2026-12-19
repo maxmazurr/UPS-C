@@ -8,6 +8,9 @@
 /* Room-list changes are combined into at most four broadcasts per second. */
 static const double MENU_INTERVAL_SECONDS = 0.25;
 
+/* Allocate the tables of users, sessions, rooms and connections
+ * for the configured limits; they never grow. There are four
+ * registered accounts per player slot, at least 64. */
 bool server_init(Server *server, const Config *config) {
     *server = (Server){.config = *config, .now = monotonic_seconds()};
     server->account_capacity = (size_t)config->max_players * 4;
@@ -29,6 +32,7 @@ bool server_init(Server *server, const Config *config) {
     return true;
 }
 
+/* Free all connections and tables; also safe after an unsuccessful server_init. */
 void server_destroy(Server *server) {
     if (server->connections) {
         for (size_t i = 0; i < server->connection_capacity; ++i) {
@@ -44,12 +48,15 @@ void server_destroy(Server *server) {
     *server = (Server){0};
 }
 
+/* True if the player can receive messages now: not lost, and
+ * with a live connection that is not about to be removed. */
 bool session_online(const Session *session) {
     return session && session->user && session->state == SESSION_ONLINE &&
         session->connection && !session->connection->remove &&
         session->connection->fd >= 0 && session->connection->session == session;
 }
 
+/* Encode a payload and append it to the client's output queue. */
 static void queue_payload(Server *server, Connection *client, int opcode,
                           const char *payload, size_t length, bool replace_menu) {
     if (!client || client->remove || client->fd < 0) return;
@@ -59,6 +66,8 @@ static void queue_payload(Server *server, Connection *client, int opcode,
     connection_queue(client, frame, size, replace_menu, server->now);
 }
 
+/* Send formatted text to one client. A text that does not fit
+ * drops the client rather than sending an incomplete message. */
 void server_send(Server *server, Connection *client, int opcode, const char *format, ...) {
     if (!client || client->remove || client->fd < 0) return;
     char payload[PROTOCOL_MAX_PAYLOAD + 1];
@@ -73,16 +82,20 @@ void server_send(Server *server, Connection *client, int opcode, const char *for
     queue_payload(server, client, opcode, payload, (size_t)length, false);
 }
 
+/* Answer a request: "1;CODE" if it was accepted, "0;CODE" if it was rejected. */
 void server_reply(Server *server, Connection *client, int opcode, bool ok, const char *message) {
     server_send(server, client, opcode, "%d;%s", ok ? 1 : 0, message);
 }
 
+/* Send a game event to every online player in the room. */
 void room_broadcast(Server *server, Room *room, const char *payload) {
     for (int i = 0; i < 2; ++i)
         if (session_online(room->players[i]))
             server_send(server, room->players[i]->connection, OP_GAME, "%s", payload);
 }
 
+/* Tell a player where they are: the room, readiness, the opponent
+ * and the match phase. Outside a room the name is GENERAL. */
 void room_send_state(Server *server, Session *session) {
     if (!session_online(session)) return;
     Room *room = session->room;
@@ -104,6 +117,8 @@ void room_send_state(Server *server, Session *session) {
                 status, phase);
 }
 
+/* After a reconnect send the running match again: the
+ * player's symbol, all marks, the turn and the timer. */
 void room_restore(Server *server, Session *session) {
     Room *room = session->room;
     if (!room || !room->game.active) return;
@@ -117,6 +132,18 @@ void room_restore(Server *server, Session *session) {
     room_send_timer(server, session);
 }
 
+/* Start a fresh turn. Reconnecting players keep the time left on the old one. */
+void room_begin_turn(Server *server, Room *room) {
+    room->turn_deadline = server->now + TURN_SECONDS;
+    room->turn_remaining = TURN_SECONDS;
+
+    char payload[16];
+    snprintf(payload, sizeof(payload), "TURN;%c", room->game.turn);
+    room_broadcast(server, room, payload);
+    for (int i = 0; i < 2; ++i)
+        room_send_timer(server, room->players[i]);
+}
+
 /* Deadlines belong to the event loop, never the client's clock or PINGs. */
 void room_send_timer(Server *server, Session *session) {
     if (!session_online(session) || !session->room) return;
@@ -128,11 +155,16 @@ void room_send_timer(Server *server, Session *session) {
     if (room->game.paused) {
         remaining = limit = RECONNECT_SECONDS;
         kind = "RECONNECT";
+        bool found = false;
         for (int i = 0; i < 2; ++i) {
             Session *player = room->players[i];
             if (player && player->state != SESSION_ONLINE) {
-                double left = player->disconnected_at + RECONNECT_SECONDS - server->now;
-                if (left <= remaining) { remaining = left; symbol = i == 0 ? 'X' : 'O'; }
+                double left = RECONNECT_SECONDS - (server->now - player->disconnected_at);
+                if (!found || left < remaining) {
+                    remaining = left;
+                    symbol = i == 0 ? 'X' : 'O';
+                    found = true;
+                }
             }
         }
     }
@@ -142,6 +174,10 @@ void room_send_timer(Server *server, Session *session) {
     server_send(server, session->connection, OP_GAME, "TIMER;%s;%c;%d", kind, symbol, milliseconds);
 }
 
+/* End a match when its time is up. If the player on turn did not
+ * move for 60 s, nobody wins. If a lost player did not return
+ * within 60 s, the online one wins, or nobody if both are away.
+ * A player who is offline gets the result after reconnecting. */
 void room_check_timeout(Server *server, Room *room) {
     if (!room || !room->game.active) return;
     bool online[2];
@@ -176,6 +212,7 @@ void room_check_timeout(Server *server, Room *room) {
     room_reset(server, room);
 }
 
+/* Move both players back to the lobby and prepare the room for the next match. */
 void room_reset(Server *server, Room *room) {
     for (int i = 0; i < 2; ++i) {
         if (room->players[i]) {
@@ -190,6 +227,9 @@ void room_reset(Server *server, Room *room) {
     server->menu_dirty = true;
 }
 
+/* Remove a player who left, or whose session expired
+ * (final_disconnect). In a waiting room the other player
+ * stays; a running match is lost by the one who leaves. */
 void room_depart(Server *server, Session *session, bool final_disconnect) {
     Room *room = session->room;
     if (!room) return;
@@ -225,6 +265,8 @@ void room_depart(Server *server, Session *session, bool final_disconnect) {
     room_reset(server, room);
 }
 
+/* Close a connection but keep its session for a return. The player
+ * becomes SHORT_LOSS, a running match is paused and the opponent is told. */
 void server_disconnect(Server *server, Connection *client) {
     Session *session = client->session;
     client->session = NULL;
@@ -251,6 +293,9 @@ void server_disconnect(Server *server, Connection *client) {
     server->menu_dirty = true;
 }
 
+/* Apply all time limits: end expired matches, delete unused
+ * accounts, disconnect silent clients (30 s), and mark a lost
+ * player as LONG_LOSS (60 s) or forget the session (120 s). */
 void server_timeouts(Server *server) {
     /* Resolve expired matches before freeing retained sessions. */
     for (int i = 0; i < server->config.lobby_count; ++i)
@@ -282,6 +327,8 @@ void server_timeouts(Server *server) {
     }
 }
 
+/* Send the room list, for example 1;MENU[LOBBY[0;Lobby1;1/2;0;Alex];LOBBY[...]]:
+ * index, name, players, whether a match is running, and the player names. */
 void server_send_menu(Server *server, Connection *client, bool replace_snapshot) {
     char menu[PROTOCOL_MAX_PAYLOAD + 1] = "1;MENU[";
     size_t used = 7;
@@ -301,6 +348,8 @@ void server_send_menu(Server *server, Connection *client, bool replace_snapshot)
     queue_payload(server, client, OP_LIST, menu, used, replace_snapshot);
 }
 
+/* Last step of each loop pass: start a match in every room where both
+ * players are ready and online, and send the room list if something changed. */
 void server_tick(Server *server) {
     for (int i = 0; i < server->config.lobby_count; ++i) {
         Room *room = &server->rooms[i];
@@ -308,14 +357,11 @@ void server_tick(Server *server) {
         if (room->game.active || !room->ready[0] || !room->ready[1] ||
             !session_online(room->players[0]) || !session_online(room->players[1])) continue;
         game_start(&room->game);
-        room->turn_deadline = server->now + TURN_SECONDS;
-        room->turn_remaining = TURN_SECONDS;
         logger_event("GAME_START", room->players[0]->user->login, room->name);
         room->ready[0] = room->ready[1] = false;
         for (int j = 0; j < 2; ++j)
             server_send(server, room->players[j]->connection, OP_GAME, "START;%c", j == 0 ? 'X' : 'O');
-        room_broadcast(server, room, "TURN;X");
-        for (int j = 0; j < 2; ++j) room_send_timer(server, room->players[j]);
+        room_begin_turn(server, room);
         server->menu_dirty = true;
     }
     if (!server->menu_dirty || server->now < server->next_menu_at) return;

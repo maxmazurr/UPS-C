@@ -20,12 +20,16 @@ class ProtocolError(ValueError):
 
 @dataclass(frozen=True)
 class Frame:
+    """One message without its header and final LF."""
+
     opcode: int
     payload: str
 
 
 @dataclass(frozen=True)
 class Room:
+    """One room from the room list."""
+
     index: int
     name: str
     players: tuple[str, ...]
@@ -36,6 +40,8 @@ class Room:
 
 @dataclass(frozen=True)
 class ServerEvent:
+    """A checked server message: its kind and named values."""
+
     kind: str
     opcode: int
     data: dict[str, object] = field(default_factory=dict)
@@ -59,6 +65,7 @@ def validate_field(value: str, limit: int, label: str = "field") -> str:
 
 
 def encode_frame(opcode: int, payload: str = "") -> bytes:
+    """Build a client frame: HHTTT, opcode, length and a printable ASCII payload."""
     if not isinstance(opcode, int) or isinstance(opcode, bool) or not 0 <= opcode <= 99:
         raise ValueError("opcode must be an integer from 0 through 99")
     if not isinstance(payload, str):
@@ -78,13 +85,16 @@ class FrameDecoder:
     """Incremental decoder for server frames, including their trailing LF."""
 
     def __init__(self) -> None:
+        """Start with no received bytes."""
         self._buffer = bytearray()
 
     @property
     def buffered_bytes(self) -> int:
+        """Number of received bytes that do not form a complete frame yet."""
         return len(self._buffer)
 
     def feed(self, data: bytes) -> list[Frame]:
+        """Add bytes and return the complete frames; malformed data raises ProtocolError."""
         if not isinstance(data, bytes):
             raise TypeError("frame input must be bytes")
         if len(self._buffer) + len(data) > MAX_BUFFER:
@@ -127,6 +137,7 @@ class FrameDecoder:
 
 
 def _strict_int(value: str, label: str, minimum: int, maximum: int) -> int:
+    """Number in the given range, written only with digits."""
     if len(value) > 10 or not _DIGITS.fullmatch(value):
         raise ProtocolError(f"invalid {label}")
     number = int(value)
@@ -136,6 +147,7 @@ def _strict_int(value: str, label: str, minimum: int, maximum: int) -> int:
 
 
 def _validate_response_field(value: str, limit: int, label: str, allow_empty: bool = False) -> str:
+    """Check a text from the server; a bad one is a protocol error."""
     if allow_empty and value == "":
         return value
     try:

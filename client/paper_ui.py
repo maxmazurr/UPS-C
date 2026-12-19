@@ -44,7 +44,10 @@ def hand_family():
 
 
 class PaperAssets:
+    """Paper images of one window, created on demand and shared by its widgets."""
+
     def __init__(self, root):
+        """Load the paper texture and compute its average color."""
         self.root = root
         with Image.open(ASSET_DIR / "texture.png") as image:
             self.texture = image.convert("RGB")
@@ -53,6 +56,7 @@ class PaperAssets:
         self._pixels = 0
 
     def photo(self, kind, width, height):
+        """Image of the given kind and size, from the cache if it was used recently."""
         key = kind, max(1, int(width)), max(1, int(height))
         photo = self._photos.get(key)
         if photo is None:
@@ -68,6 +72,7 @@ class PaperAssets:
         return photo
 
     def _grain(self, width, height):
+        """Flat paper of the given size."""
         # Seamless tile at native 1:1 grain: no large upscaled intermediate buffer.
         tw, th = self.texture.size
         if width <= tw and height <= th:
@@ -79,6 +84,7 @@ class PaperAssets:
         return canvas
 
     def _torn_piece(self, width, height, pose="strip"):
+        """Strip or sheet of paper with torn edges and a soft shadow."""
         # Only the 1-channel tear mask is rasterized at 2x for antialiased edges;
         # grain and compositing stay at 1x to avoid 4x RGBA allocations and Lanczos cost.
         w, h = width * 2, height * 2
@@ -139,6 +145,7 @@ class PaperAssets:
 
 
 def assets_for(widget):
+    """Images for the window of this widget, created on first use."""
     root = widget.winfo_toplevel()
     if not hasattr(root, "_paper_assets"):
         root._paper_assets = PaperAssets(root)
@@ -148,6 +155,7 @@ def assets_for(widget):
 class PaperPanel(ctk.CTkFrame):
     """Texture on the existing CTk canvas; no new widgets or animation loop."""
     def __init__(self, master, *, ruled=False, binding=False, torn=False, lifted=False, **kwargs):
+        """Options: ruled (grid), binding (punched holes), torn (rough edges), lifted (shadow)."""
         self.ruled = ruled
         self.binding = binding
         self.torn = torn
@@ -161,6 +169,7 @@ class PaperPanel(ctk.CTkFrame):
             tk.Misc.bind(self, "<Configure>", lambda event: self._draw(), add="+")
 
     def configure(self, require_redraw=False, **kwargs):
+        """Add the option lifted to the standard ones."""
         if "lifted" in kwargs:
             lifted = bool(kwargs.pop("lifted"))
             require_redraw |= lifted != self.lifted
@@ -168,6 +177,7 @@ class PaperPanel(ctk.CTkFrame):
         super().configure(require_redraw=require_redraw, **kwargs)
 
     def _draw(self, no_color_updates=False):
+        """Cover the standard frame with paper; redraw it only after a size or state change."""
         super()._draw(no_color_updates)
         # Resizing children can dispatch Configure while the parent is closing.
         if not self._canvas.winfo_exists():
@@ -239,6 +249,7 @@ class PaperPanel(ctk.CTkFrame):
 class PaperEntry(ctk.CTkEntry):
     """Torn paper around the native editor, with room for every paper edge."""
     def __init__(self, master, **kwargs):
+        """Set the paper colors and the handwriting font."""
         self._paper_key = None
         kwargs.update(corner_radius=0, border_width=0, text_color=RED_INK,
                       fg_color=assets_for(master).paper_color)
@@ -251,9 +262,11 @@ class PaperEntry(ctk.CTkEntry):
         self._canvas.bind("<Button-1>", lambda event: self.focus_set())
 
     def configure(self, require_redraw=False, **kwargs):
+        """Redraw the paper also after a change of state."""
         super().configure(require_redraw=require_redraw or "state" in kwargs, **kwargs)
 
     def _create_grid(self):
+        """Leave room for the torn edges around the text field."""
         self._canvas.grid(column=0, row=0, sticky="nsew")
         self._entry.grid(column=0, row=0, sticky="ew",
                          padx=round(self._apply_widget_scaling(16)),
@@ -261,6 +274,7 @@ class PaperEntry(ctk.CTkEntry):
                                round(self._apply_widget_scaling(16))))
 
     def _draw(self, no_color_updates=False):
+        """Show the paper behind the text field."""
         super()._draw(no_color_updates)
         self._entry.configure(disabledforeground="#A7817A")
         width = max(1, round(self._apply_widget_scaling(self._current_width)))
@@ -278,6 +292,7 @@ class PaperEntry(ctk.CTkEntry):
 class PaperButton(ctk.CTkButton):
     """Generated torn paper with editable Canvas text and normal CTk commands."""
     def __init__(self, master, **kwargs):
+        """Extra options: tab marks a navigation button, emphasis the selected one."""
         self._paper_photo = None
         self._shown_photo = None
         self._ink_hover = False
@@ -305,10 +320,12 @@ class PaperButton(ctk.CTkButton):
         self._canvas.bind("<Unmap>", self._on_leave, add="+")
 
     def destroy(self):
+        """Stop the hover timer together with the button."""
         self._stop_hover()
         super().destroy()
 
     def _draw(self, no_color_updates=False):
+        """Draw the paper and the text on the canvas instead of the standard label."""
         super()._draw(no_color_updates)
         if self._text_label is not None:
             self._text_label.grid_remove()
@@ -325,12 +342,14 @@ class PaperButton(ctk.CTkButton):
         self._paint_ink()
 
     def configure(self, require_redraw=False, **kwargs):
+        """Add the option emphasis; a new text or font causes a redraw."""
         if "emphasis" in kwargs:
             self.emphasis = kwargs.pop("emphasis")
             require_redraw = True
         super().configure(require_redraw=require_redraw or "text" in kwargs or "font" in kwargs, **kwargs)
 
     def _paint_ink(self):
+        """Choose the paper, color and text position for the current state."""
         disabled = self._state == tk.DISABLED
         self._canvas.configure(takefocus=0 if disabled else 1)
         color = "#87919A" if disabled else INK
@@ -358,10 +377,12 @@ class PaperButton(ctk.CTkButton):
         self._canvas.coords("paper-text", width / 2, height / 2 - 1 + lift)
 
     def _hover_active(self):
+        """True while the paper should move under the mouse."""
         return (self._ink_hover and not self._pressed and self._state != tk.DISABLED
                 and self.winfo_viewable() and getattr(self.winfo_toplevel(), "_paper_motion", True))
 
     def _advance_hover(self):
+        """Show the next of the three hover images."""
         self._hover_timer = None
         if not self._hover_active():
             self._paint_ink()
@@ -373,29 +394,34 @@ class PaperButton(ctk.CTkButton):
         self._hover_timer = self._timer_owner.after(HOVER_INTERVAL_MS, self._advance_hover)
 
     def _stop_hover(self):
+        """Cancel the hover timer and return to the first image."""
         if self._hover_timer is not None:
             self._timer_owner.after_cancel(self._hover_timer)
             self._hover_timer = None
         self._hover_frame = 0
 
     def _on_enter(self, event=None):
+        """The mouse is over the button."""
         self._mouse_inside = True
         self._ink_hover = True
         self._paint_ink()
 
     def _on_leave(self, event=None):
+        """The mouse has left, or the button was hidden."""
         self._mouse_inside = False
         self._ink_hover = False
         self._pressed = False
         self._paint_ink()
 
     def _on_press(self, event=None):
+        """Show the pressed look and take the keyboard focus."""
         if self._state != tk.DISABLED:
             self._canvas.focus_set()
             self._pressed = True
             self._paint_ink()
 
     def _on_release(self, event=None):
+        """Run the command if the mouse is still over the button."""
         # Event-driven feedback: no CTk click-animation timer on an unmounted button.
         self._pressed = False
         self._paint_ink()
@@ -403,23 +429,28 @@ class PaperButton(ctk.CTkButton):
             self.invoke()
 
     def _focus_changed(self, focused):
+        """Highlight the button that has the keyboard focus."""
         self._ink_focus = focused
         self._paint_ink()
 
     def _key_activate(self, event):
+        """Enter and Space work as a click."""
         self.invoke()
         return "break"
 
     def focus_set(self):
+        """Give the keyboard focus to the canvas, which handles the keys."""
         self._canvas.focus_set()
 
     def focus_force(self):
+        """Same as focus_set, even if another window is active."""
         self._canvas.focus_force()
 
 
 class PaperChoices(ctk.CTkFrame):
     """A small row of paper buttons with the same set/get behavior as a selector."""
     def __init__(self, master, *, values, command, height=38, font=None):
+        """Create one button for each value."""
         super().__init__(master, height=height, fg_color="transparent", corner_radius=0)
         self.grid_propagate(False)
         self._command = command
@@ -435,10 +466,12 @@ class PaperChoices(ctk.CTkFrame):
         self.grid_rowconfigure(0, weight=1)
 
     def _choose(self, value):
+        """Select the clicked value and report it."""
         self.set(value)
         self._command(value)
 
     def set(self, value):
+        """Select a value without calling the command."""
         if value not in self._buttons:
             raise ValueError("Unknown paper choice")
         self._value = value
@@ -446,9 +479,11 @@ class PaperChoices(ctk.CTkFrame):
             button.configure(emphasis=choice == value)
 
     def get(self):
+        """Return the selected value."""
         return self._value
 
     def configure(self, **kwargs):
+        """Apply state to all buttons."""
         if "state" in kwargs:
             state = kwargs.pop("state")
             for button in self._buttons.values():

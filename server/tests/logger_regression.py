@@ -251,10 +251,35 @@ def log_rotation_failure_preserves_existing_log():
         assert tail.rstrip().endswith("Server stopped"), tail
 
 
+def log_rotation_recovers_after_temporary_failure():
+    with tempfile.TemporaryDirectory(prefix="ttt-logger-rotate-recover-") as temp:
+        root = pathlib.Path(temp)
+        log_path = root / "server.log"
+        backup_path = root / "server.log.1"
+        backup_path.mkdir()
+        seed_size = 2 * 1024 * 1024 - 8
+        log_path.write_bytes(b"X" * seed_size)
+        with running_server(root, stdout=subprocess.DEVNULL) as (process, peer):
+            peer.request("06", "PING", "1;PONG")
+            # Remove the temporary blocker and wait past the 1 s retry cooldown.
+            backup_path.rmdir()
+            time.sleep(1.2)
+            peer.login("rotator")
+            process.terminate()
+            process.wait(timeout=3)
+            assert process.returncode == 0, process.returncode
+        assert backup_path.is_file(), "server.log did not rotate after blocker was removed"
+        assert backup_path.stat().st_size > seed_size
+        rotated = log_path.read_text()
+        assert "LOGIN user=rotator" in rotated, rotated
+        assert rotated.rstrip().endswith("Server stopped"), rotated
+
+
 if __name__ == "__main__":
     for check in (undrained_console, blocked_log_file, parent_kill_removes_writer,
                   dead_writer_does_not_kill_server, terminal_interrupt_keeps_final_records,
                   stop_by_name_keeps_final_records, player_and_game_events,
-                  log_rotates_at_size_limit, log_rotation_failure_preserves_existing_log):
+                  log_rotates_at_size_limit, log_rotation_failure_preserves_existing_log,
+                  log_rotation_recovers_after_temporary_failure):
         check()
         print("PASS", check.__name__, flush=True)

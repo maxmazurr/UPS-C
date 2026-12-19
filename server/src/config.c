@@ -4,11 +4,13 @@
 #include <stdio.h>
 #include <string.h>
 
+/* Whitespace around keys and values; '\r' appears in files saved on Windows. */
 static bool is_space(char ch)
 {
     return ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n';
 }
 
+/* Remove surrounding whitespace in place and return the new start of the text. */
 static char *trim(char *text)
 {
     while (is_space(*text)) {
@@ -40,6 +42,9 @@ static int parse_number(const char *text, int maximum)
     return value <= maximum ? value : 0;
 }
 
+/* Store one key=value line. Comments, unknown keys and keys
+ * without a value are skipped. An invalid value is stored
+ * as 0 or an empty string, which config_load rejects. */
 static void parse_line(Config *config, char *line)
 {
     if (line[0] == '#') {
@@ -70,6 +75,8 @@ static void parse_line(Config *config, char *line)
     }
 }
 
+/* Read the file into a temporary Config and copy it to the caller
+ * only when every line and every required setting is valid. */
 bool config_load(Config *config, const char *path)
 {
     if (config == NULL || path == NULL) {

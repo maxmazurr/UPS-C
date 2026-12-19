@@ -258,6 +258,74 @@ class TransportTests(unittest.TestCase):
             client.close()
             thread.join(2)
 
+    def test_delayed_reconnect_reply_past_60s_stops_as_manual(self):
+        listener = socket.socket()
+        listener.bind(("127.0.0.1", 0))
+        listener.listen()
+        listener.settimeout(5)
+        port = listener.getsockname()[1]
+        second_connected = threading.Event()
+        release_reply = threading.Event()
+        errors = []
+        key = "c" * 64
+
+        def serve():
+            try:
+                with listener.accept()[0] as first:
+                    first.settimeout(4)
+                    first.recv(4096)
+                    first.sendall(encode_frame(7, "1;GUEST_OK") + b"\n")
+                # Close immediately to trigger automatic reconnection.
+                with listener.accept()[0] as second:
+                    second.settimeout(4)
+                    second.recv(4096)
+                    second_connected.set()
+                    release_reply.wait(3)
+                    try:
+                        second.sendall(encode_frame(7, "1;GUEST_OK") + b"\n")
+                    except OSError:
+                        pass
+            except Exception as exc:
+                errors.append(exc)
+            finally:
+                listener.close()
+
+        thread = threading.Thread(target=serve)
+        thread.start()
+        real_monotonic = time.monotonic
+        offset = [0.0]
+
+        def shifted_monotonic():
+            return real_monotonic() + offset[0]
+
+        client = NetworkClient("127.0.0.1", port)
+        try:
+            with patch("client.network.time.monotonic", side_effect=shifted_monotonic):
+                self.assertTrue(client.start_guest("Alice", key))
+                # Wait until the reconnect socket is open and waiting for GUEST_OK,
+                # then jump the clock past the 60 s reconnect limit before replying.
+                self.assertTrue(second_connected.wait(4))
+                offset[0] = 61.0
+                time.sleep(0.05)
+                release_reply.set()
+                deadline = real_monotonic() + 4
+                events = []
+                while real_monotonic() < deadline:
+                    events.extend(client.drain_events())
+                    if any(e.kind == "status" and e.data.get("state") == "manual" for e in events):
+                        break
+                    time.sleep(0.01)
+                statuses = [e.data for e in events if e.kind == "status"]
+                self.assertFalse(any(s.get("restored") for s in statuses), statuses)
+                self.assertTrue(any(s.get("state") == "manual" and s.get("reason") == "recovery_expired"
+                                    for s in statuses), statuses)
+        finally:
+            release_reply.set()
+            client.close()
+            thread.join(5)
+            self.assertFalse(thread.is_alive())
+            self.assertEqual(errors, [])
+
 
 if __name__ == "__main__":
     unittest.main()

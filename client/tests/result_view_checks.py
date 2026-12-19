@@ -25,6 +25,7 @@ class ResultViewChecks(unittest.TestCase):
         self.errors = []
         self.app.report_callback_exception = lambda *args: self.errors.append(str(args[1]))
         self.app.game.room_id = 0
+        self.app.game.room_name = "Lobby1"
         self.app.current_room = "Lobby1"
         self.app.game.symbol = self.app.game.turn = "X"
         self.app.game.phase = "ACTIVE"
@@ -46,8 +47,14 @@ class ResultViewChecks(unittest.TestCase):
 
     def finish(self, result="WIN", symbol="X", general=True):
         app = self.app
-        for column in range(5):
-            app.game.board[2][column] = symbol
+        if result == "DRAW":
+            app.game.board = [
+                ["X" if (r + c // 2) % 2 == 0 else "O" for c in range(10)]
+                for r in range(10)
+            ]
+        else:
+            for column in range(5):
+                app.game.board[2][column] = symbol
         app._draw_board()
         app._handle_frame(ServerEvent("end", 7, {"result": result, "symbol": symbol}))
         if general:
@@ -92,6 +99,7 @@ class ResultViewChecks(unittest.TestCase):
         app.game.enter_room("Lobby2")
         app.game.room_id = 1
         app.game.symbol = "X"
+        app.game.phase = "ACTIVE"
         app._show_game()
         self.finish(symbol="O")
         self.assertEqual(app.result_title.cget("text"), "O wins!")
@@ -114,7 +122,9 @@ class ResultViewChecks(unittest.TestCase):
         self.pump(.1)
         self.assertEqual(app.page, "menu")
         app.game.room_id = 0
+        app.game.room_name = "Lobby1"
         app.game.symbol = "X"
+        app.game.phase = "ACTIVE"
         app._show_game()
         self.finish(general=False)
         timer = app._result_timer

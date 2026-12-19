@@ -34,6 +34,22 @@ class GuestSessionTests(unittest.TestCase):
                                         'name': 'Alice', 'key': 'bad'}), encoding='utf-8')
             self.assertNotEqual(GuestSession(path).prepare('localhost', 5000, 'Alice'), first)
 
+    def test_rejected_name_attempt_preserves_existing_session_key(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'session.json'
+            session = GuestSession(path)
+            alice_key = session.prepare('127.0.0.1', 5000, 'Alice')
+            bob_key = session.prepare('127.0.0.1', 5000, 'Bob')
+            self.assertNotEqual(bob_key, alice_key)
+            # Even before explicit forget, Alice's saved key survives a restart.
+            self.assertEqual(GuestSession(path).prepare('127.0.0.1', 5000, 'Alice'), alice_key)
+            # After NAME_IN_USE, forgetting Bob restores Alice as the last saved identity.
+            session.prepare('127.0.0.1', 5000, 'Bob')
+            session.forget('127.0.0.1', 5000, 'Bob')
+            reloaded = GuestSession(path)
+            self.assertEqual(reloaded.settings['name'], 'Alice')
+            self.assertEqual(reloaded.prepare('127.0.0.1', 5000, 'Alice'), alice_key)
+
 
 if __name__ == '__main__':
     unittest.main()

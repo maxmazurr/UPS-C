@@ -23,6 +23,8 @@ from .protocol import (
 
 @dataclass(frozen=True)
 class NetworkEvent:
+    """Message for the GUI: a status change, an error or a server frame."""
+
     kind: str
     data: dict[str, object]
 
@@ -31,6 +33,7 @@ class NetworkClient:
     """Own one network thread. The Tk thread only calls methods and drains events."""
 
     def __init__(self, host: str, port: int) -> None:
+        """Check the address and the port; start() opens the connection."""
         host = host.strip()
         if not host or len(host) > 253 or any(ord(ch) < 0x21 or ord(ch) > 0x7E for ch in host):
             raise ValueError("server address must be printable ASCII")
@@ -56,16 +59,19 @@ class NetworkClient:
 
     @property
     def connected(self) -> bool:
+        """True from a successful login until the connection is lost."""
         with self._lock:
             return self._connected
 
     @property
     def fatal_error(self) -> str | None:
+        """Set if the event queue overflowed because the GUI did not empty it."""
         with self._lock:
             return self._fatal_error
 
     @property
     def running(self) -> bool:
+        """True while the network thread is alive."""
         return self._thread is not None and self._thread.is_alive()
 
     def start(
@@ -76,6 +82,7 @@ class NetworkClient:
         register: bool = False,
         *, guest: bool = False,
     ) -> bool:
+        """Check the login data and start the network thread; possible only once."""
         if self._thread is not None:
             return False
         self._login = validate_field(login, 32, "login")
@@ -94,9 +101,11 @@ class NetworkClient:
         return True
 
     def start_guest(self, name: str, key: str) -> bool:
+        """Enter with a name and a session key instead of an account."""
         return self.start(name, key, guest=True)
 
     def drain_events(self, limit: int = 64) -> list[NetworkEvent]:
+        """Take the waiting events without blocking; the GUI calls this regularly."""
         result: list[NetworkEvent] = []
         for _ in range(max(0, min(limit, 256))):
             try:
@@ -106,6 +115,7 @@ class NetworkClient:
         return result
 
     def _discard_commands(self) -> None:
+        """Drop the unsent commands of a lost connection."""
         while True:
             try:
                 self._commands.get_nowait()
@@ -113,23 +123,29 @@ class NetworkClient:
                 return
 
     def request_rooms(self) -> bool:
+        """02 LIST: ask for the room list."""
         return self._send(2, "")
 
     def join_room(self, name: str) -> bool:
+        """03 JOIN: ask to enter a room."""
         return self._send(3, validate_field(name, 16, "room name"))
 
     def leave_room(self, name: str) -> bool:
+        """04 LEAVE: ask to leave a room."""
         return self._send(4, validate_field(name, 16, "room name"))
 
     def ready(self) -> bool:
+        """05 READY: announce that the player wants to start."""
         return self._send(5, "READY")
 
     def move(self, row: int, column: int) -> bool:
+        """05 MOVE: send a move; coordinates outside the board are refused here."""
         if type(row) is not int or type(column) is not int or not 0 <= row <= 9 or not 0 <= column <= 9:
             return False
         return self._send(5, f"MOVE;{row};{column}")
 
     def close(self) -> None:
+        """Stop the network thread without waiting for its end."""
         if not self._stop.is_set():
             logger.info("connection_closed player=%r host=%r port=%d", self._login, self.host, self.port)
         self._stop.set()
@@ -150,6 +166,7 @@ class NetworkClient:
         # for running to become false before starting a replacement worker.
 
     def _wake(self) -> None:
+        """Interrupt select() so that a new command is sent at once."""
         with self._lock:
             wake = self._wake_w
         if wake is not None:
@@ -159,6 +176,7 @@ class NetworkClient:
                 pass
 
     def _send(self, opcode: int, payload: str) -> bool:
+        """Queue a command; False if the client is offline or the queue is full."""
         with self._lock:
             if not self._connected or self._stop.is_set():
                 return False
@@ -170,6 +188,7 @@ class NetworkClient:
         return True
 
     def _post(self, kind: str, **data: object) -> bool:
+        """Pass an event to the GUI; if its queue is full, stop the client."""
         if kind in ("status", "error"):
             # Do not log frame data or command payloads (LOGIN/GUEST contain secrets).
             details = {key: str(data[key])[:256] for key in
@@ -188,18 +207,30 @@ class NetworkClient:
             return False
 
     def _set_socket(self, sock: socket.socket | None) -> None:
+        """Share the current socket with close(), which runs in another thread."""
         with self._lock:
             self._socket = sock
 
     def _set_connected(self, value: bool) -> None:
+        """Change the flag that the GUI thread reads."""
         with self._lock:
             self._connected = value
 
     def _run(self) -> None:
+        """Network thread: connect, log in and exchange frames until close().
+
+        Each pass of the outer loop is one connection. The inner loop waits in select()
+        for server data, for a command from the GUI or for the next deadline: PING every
+        5 s, 15 s of silence, 20 s for the login. After a failure it retries every second
+        for 60 s and then leaves reconnecting to the player. An invalid server response
+        ends the thread at once.
+        """
         started = time.monotonic()
         ever_authenticated = False
         registration_done = not self._register
-        reconnect_deadline: float | None = None
+        retry_deadline: float | None = started + 60.0
+        last_reason = "server_unavailable"
+        attempt = 0
         wake_r: socket.socket | None = None
         wake_w: socket.socket | None = None
         try:
@@ -223,7 +254,16 @@ class NetworkClient:
                 authenticated_here = False
                 failure_reason = "server_unavailable"
                 try:
-                    sock = socket.create_connection((self.host, self.port), timeout=3.0)
+                    connect_timeout = 3.0
+                    if attempt > 0 and retry_deadline is not None:
+                        remaining = retry_deadline - time.monotonic()
+                        if remaining <= 0.0:
+                            reason = "recovery_expired" if ever_authenticated else last_reason
+                            self._post("status", state="manual", reason=reason, message="connection timed out")
+                            return
+                        connect_timeout = min(3.0, remaining)
+                    attempt += 1
+                    sock = socket.create_connection((self.host, self.port), timeout=connect_timeout)
                     if self._stop.is_set():
                         sock.close()
                         return
@@ -248,9 +288,12 @@ class NetworkClient:
 
                     while not self._stop.is_set():
                         now = time.monotonic()
+                        auth_deadline = auth_started + 20.0
+                        if retry_deadline is not None:
+                            auth_deadline = min(auth_deadline, retry_deadline)
                         if authenticated_here and now - last_received > 15.0:
                             raise TimeoutError("server is not responding")
-                        if not authenticated_here and now - auth_started > 20.0:
+                        if not authenticated_here and now >= auth_deadline:
                             raise TimeoutError("server did not confirm the connection")
 
                         if authenticated_here and now >= next_ping:
@@ -268,13 +311,13 @@ class NetworkClient:
                                     raise ProtocolError("client output buffer exceeded 64 KiB")
                                 outgoing.extend(encoded)
 
+                        next_deadline = (min(next_ping, last_received + 15.0) if authenticated_here
+                                         else auth_deadline)
                         if wake_r is not None:
-                            next_deadline = (min(next_ping, last_received + 15.0) if authenticated_here
-                                             else auth_started + 20.0)
                             timeout = max(0.0, min(2.0, next_deadline - now))
                             read_list = [sock, wake_r]
                         else:
-                            timeout = 0.2
+                            timeout = max(0.0, min(0.2, next_deadline - now))
                             read_list = [sock]
                         readable, writable, _ = select.select(
                             read_list, [sock] if outgoing else [], [], timeout
@@ -296,6 +339,8 @@ class NetworkClient:
                                 event = parse_server_frame(frame)
                                 last_received = time.monotonic()
                                 if not authenticated_here:
+                                    if retry_deadline is not None and last_received >= retry_deadline:
+                                        raise TimeoutError("server did not confirm the connection")
                                     if frame.opcode != expected_opcode or event.kind != "ack":
                                         raise ProtocolError("unexpected response before login")
                                     if not event.data["success"]:
@@ -336,7 +381,7 @@ class NetworkClient:
                                         restored=ever_authenticated,
                                     )
                                     ever_authenticated = True
-                                    reconnect_deadline = None
+                                    retry_deadline = None
                                 self._post("frame", event=event)
                         if writable:
                             try:
@@ -364,23 +409,23 @@ class NetworkClient:
                         break
                     now = time.monotonic()
                     self._discard_commands()
+                    last_reason = failure_reason
+                    if retry_deadline is None:
+                        retry_deadline = now + 60.0
+                    remaining = retry_deadline - now
+                    if remaining <= 0.0:
+                        reason = "recovery_expired" if ever_authenticated else failure_reason
+                        self._post("status", state="manual", reason=reason, message=str(exc))
+                        return
                     if ever_authenticated:
-                        if reconnect_deadline is None:
-                            reconnect_deadline = now + 60.0
-                        if now >= reconnect_deadline:
-                            self._post("status", state="manual", reason="recovery_expired", message=str(exc))
-                            return
                         self._post(
                             "status",
                             state="reconnecting",
-                            seconds=max(0, int(reconnect_deadline - now)),
+                            seconds=max(0, int(remaining)),
                         )
-                    elif now - started >= 60.0:
-                        self._post("status", state="manual", reason=failure_reason, message=str(exc))
-                        return
                     else:
                         self._post("status", state="connecting", reason=failure_reason, message=str(exc))
-                    self._stop.wait(1.0)
+                    self._stop.wait(min(1.0, remaining))
                 finally:
                     self._set_connected(False)
                     self._set_socket(None)

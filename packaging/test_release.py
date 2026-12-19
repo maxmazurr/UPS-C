@@ -39,6 +39,9 @@ class ReleaseTests(unittest.TestCase):
             with zipfile.ZipFile(windows) as archive:
                 names.update(archive.namelist())
                 self.assertTrue(required <= set(archive.namelist()))
+                # Plain make on Windows has no Unix tools to run the recipes with.
+                for makefile in ('TicTacToe/Makefile', 'TicTacToe/client/Makefile'):
+                    self.assertNotRegex(archive.read(makefile).decode(), r'(?m)^\t@?(touch|rm|cp|mkdir|printf)\b')
                 self.assertIn('TicTacToe/Play-Windows.bat', archive.namelist())
                 self.assertIn('TicTacToe/Preview-Windows.bat', archive.namelist())
                 self.assertIn(b'client\\run.bat" --demo', archive.read('TicTacToe/Preview-Windows.bat'))

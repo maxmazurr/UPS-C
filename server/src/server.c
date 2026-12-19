@@ -14,16 +14,19 @@
 enum { IO_BUDGET = 64 * 1024, FRAME_BUDGET = 64, ACCEPT_BUDGET = 16 };
 static volatile sig_atomic_t stop_requested;
 
+/* SIGINT/SIGTERM handler: only set a flag; the event loop then ends on its own. */
 static void request_stop(int signal_number) {
     (void)signal_number;
     stop_requested = 1;
 }
 
+/* Make calls on this socket return at once instead of waiting for the client. */
 static bool nonblocking(int fd) {
     int flags = fcntl(fd, F_GETFL, 0);
     return flags >= 0 && fcntl(fd, F_SETFL, flags | O_NONBLOCK) == 0;
 }
 
+/* True if the buffer holds a complete frame, or a header that is already invalid. */
 static bool frame_ready(const Connection *client) {
     int opcode;
     size_t length;
@@ -38,6 +41,9 @@ static void stop_reading(Server *server, Connection *client) {
     connection_consume_input(client, client->input_size, server->now);
 }
 
+/* Run the complete frames waiting in the input buffer. An invalid
+ * header or the third rejected command stops reading from this client.
+ * FRAME_BUDGET keeps one busy client from delaying the others. */
 static void process_frames(Server *server, Connection *client, size_t *frames) {
     while (!client->remove && *frames < FRAME_BUDGET) {
         int opcode;
@@ -66,6 +72,7 @@ static void process_frames(Server *server, Connection *client, size_t *frames) {
     }
 }
 
+/* Detach, close and free every connection marked for removal. */
 static void cleanup(Server *server) {
     for (size_t i = 0; i < server->connection_capacity; ++i) {
         Connection *client = server->connections[i];
@@ -77,6 +84,9 @@ static void cleanup(Server *server) {
     }
 }
 
+/* Receive and process what has arrived, up to the budgets.
+ * When the client closes its side, complete frames are
+ * still executed; an unfinished one drops the connection. */
 static void read_client(Server *server, Connection *client) {
     size_t bytes = 0, frames = 0;
     char buffer[8192];
@@ -100,6 +110,7 @@ static void read_client(Server *server, Connection *client) {
     if (client->read_closed && client->input_size && !frame_ready(client)) client->remove = true;
 }
 
+/* Accept new clients into free slots; a client over the limit is closed at once. */
 static void accept_clients(Server *server, int listener, double *retry_at) {
     for (int i = 0; i < ACCEPT_BUDGET; ++i) {
         int fd = accept(listener, NULL, NULL);
@@ -127,12 +138,59 @@ static void accept_clients(Server *server, int listener, double *retry_at) {
             continue;
         }
         Connection *client = malloc(sizeof(*client));
-        if (!client) { close(fd); *retry_at = server->now + 1; break; }
+        if (!client) {
+            close(fd);
+            *retry_at = server->now + 1;
+            break;
+        }
         connection_init(client, fd, server->now);
         server->connections[slot] = client;
     }
 }
 
+/* Process buffered frames and build a compact poll list. The listener uses
+ * slot 0, so snapshot[i] belongs to descriptors[i + 1]. */
+static size_t prepare_poll(Server *server, struct pollfd *descriptors,
+                           Connection **snapshot, bool *buffered_work) {
+    size_t count = 0;
+    *buffered_work = false;
+    for (size_t i = 0; i < server->connection_capacity; ++i) {
+        Connection *client = server->connections[i];
+        if (!client || client->remove) continue;
+
+        bool ready = frame_ready(client);
+        if (ready) {
+            size_t frames = 0;
+            process_frames(server, client, &frames);
+            ready = frame_ready(client);
+            if (ready) *buffered_work = true;
+            if (client->read_closed && client->input_size && !ready)
+                client->remove = true;
+        }
+        if (client->remove) continue;
+
+        short events = client->read_closed || ready ? 0 : POLLIN;
+        if (connection_pending(client)) events |= POLLOUT;
+        snapshot[count] = client;
+        descriptors[count + 1] = (struct pollfd){client->fd, events, 0};
+        ++count;
+    }
+    return count;
+}
+
+/* Bound the time spent waiting for login, a complete frame or a write. */
+static bool client_timed_out(const Connection *client, double now) {
+    if (!client->session && now - client->accepted_at >= AUTH_SECONDS)
+        return true;
+    if (client->frame_started_at > 0 && now - client->frame_started_at >= FRAME_SECONDS)
+        return true;
+    return connection_pending(client) && now - client->output_progress_at >= OUTPUT_STALL_SECONDS;
+}
+
+/* The event loop, the only thread of the server. One pass: process buffered
+ * frames, wait in poll() for at most 250 ms, read and write the ready
+ * sockets, accept clients, check deadlines, start matches and send room
+ * lists. Returns 0 after SIGINT or SIGTERM and 1 after a system error. */
 int server_run(Server *server, int listener) {
     stop_requested = 0;
     struct sigaction action = {0};
@@ -151,24 +209,9 @@ int server_run(Server *server, int listener) {
     while (!stop_requested) {
         server->now = monotonic_seconds();
         cleanup(server);
-        bool buffered_work = false;
-        size_t count = 0;
+        bool buffered_work;
         descriptors[0] = (struct pollfd){server->now >= accept_retry_at ? listener : -1, POLLIN, 0};
-        for (size_t i = 0; i < server->connection_capacity; ++i) {
-            Connection *client = server->connections[i];
-            if (!client || client->remove) continue;
-            if (frame_ready(client)) {
-                size_t frames = 0;
-                process_frames(server, client, &frames);
-                buffered_work = buffered_work || frame_ready(client);
-                if (client->read_closed && client->input_size && !frame_ready(client)) client->remove = true;
-            }
-            if (client->remove) continue;
-            short events = client->read_closed || frame_ready(client) ? 0 : POLLIN;
-            if (connection_pending(client)) events |= POLLOUT;
-            snapshot[count++] = client;
-            descriptors[count] = (struct pollfd){client->fd, events, 0};
-        }
+        size_t count = prepare_poll(server, descriptors, snapshot, &buffered_work);
         /* poll's count must stay below RLIMIT_NOFILE, even for unused slots. */
         int result = poll(descriptors, count + 1, buffered_work ? 0 : 250);
         server->now = monotonic_seconds();
@@ -177,7 +220,10 @@ int server_run(Server *server, int listener) {
             status = 1;
             break;
         }
-        if (descriptors[0].revents & (POLLERR | POLLNVAL | POLLHUP)) { status = 1; break; }
+        if (descriptors[0].revents & (POLLERR | POLLNVAL | POLLHUP)) {
+            status = 1;
+            break;
+        }
         /* Apply every failed connection of this batch before any command runs:
          * a MOVE must see its opponent offline whatever their slot order. */
         for (size_t i = 0; i < count; ++i)
@@ -195,11 +241,7 @@ int server_run(Server *server, int listener) {
         for (size_t i = 0; i < server->connection_capacity; ++i) {
             Connection *client = server->connections[i];
             if (!client || client->remove) continue;
-            if ((!client->session && server->now - client->accepted_at >= AUTH_SECONDS) ||
-                (client->frame_started_at > 0 &&
-                 server->now - client->frame_started_at >= FRAME_SECONDS) ||
-                (connection_pending(client) &&
-                 server->now - client->output_progress_at >= OUTPUT_STALL_SECONDS)) {
+            if (client_timed_out(client, server->now)) {
                 client->remove = true;
                 continue;
             }

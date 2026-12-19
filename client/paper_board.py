@@ -42,6 +42,7 @@ def mark_strokes(symbol, seed, pose=0):
     shape, nudge = random.Random(seed), random.Random(seed * 7919 + pose)
 
     def vary(amount):
+        """Small shift for the other poses; pose 0 stays exact."""
         return nudge.uniform(-amount, amount) if pose else 0.0
 
     angle, tilt = shape.uniform(-.07, .07) + vary(.015), shape.uniform(-.05, .05)
@@ -81,6 +82,7 @@ def mark_strokes(symbol, seed, pose=0):
 
 
 def _graphite_grain(width, height):
+    """Pencil grain in the given size, tiled from one 128x128 image."""
     global _GRAIN_TILE
     if _GRAIN_TILE is None:
         noise = Image.frombytes("L", (128, 128), random.Random(5).randbytes(128 * 128))
@@ -175,7 +177,13 @@ def winning_segment(board):
 
 
 class PaperBoard(tk.Canvas):
+    """Canvas with the paper, the grid and the drawn marks.
+
+    It only shows a position; rules are checked by the model and the server.
+    """
+
     def __init__(self, master, **kwargs):
+        """Create an empty canvas; the first render() draws the paper."""
         super().__init__(master, bg=PAPER, highlightthickness=0, **kwargs)
         self._timer_owner = self.winfo_toplevel()
         self.animation_timer: str | None = None
@@ -205,17 +213,20 @@ class PaperBoard(tk.Canvas):
         self.bind("<Destroy>", lambda event: self.pause())
 
     def geometry(self):
+        """Left edge, top edge and cell size of the grid in pixels."""
         width, height = max(1, self.winfo_width()), max(1, self.winfo_height())
         side = min(width, height) - 4
         return (width - side) / 2, (height - side) / 2, side / 10
 
     def cell_at(self, x, y):
+        """Row and column under the mouse, or None outside the grid."""
         left, top, cell = self.geometry()
         if cell <= 0 or not (left <= x < left + cell * 10 and top <= y < top + cell * 10):
             return None
         return int((y - top) / cell), int((x - left) / cell)
 
     def _paper(self):
+        """Draw the paper and the grid lines."""
         width, height = self.winfo_width(), self.winfo_height()
         self._paper_photo = assets_for(self).photo("paper", width, height)
         self.create_image(0, 0, image=self._paper_photo, anchor="nw", tags="paper")
@@ -230,14 +241,17 @@ class PaperBoard(tk.Canvas):
 
     @staticmethod
     def _seed(key, symbol):
+        """Pick one of the prepared shapes so that neighboring marks differ."""
         variant = (key[0] * 5 + key[1] * 3) % MARK_VARIANTS
         return variant * 103 + (1 if symbol == "X" else 7)
 
     def _cell_center(self, key):
+        """Canvas coordinates of the middle of a cell."""
         left, top, cell = self.geometry()
         return left + (key[1] + .5) * cell, top + (key[0] + .5) * cell
 
     def _mark_photo(self, key, pose=0, progress=1.0, opacity=1.0, symbol=None):
+        """Image of one mark for the current cell size."""
         # Finished marks share the bounded hand-drawn variant pool; partial frames are transient.
         symbol = symbol or self._pieces[key]
         seed = self._seed(key, symbol)
@@ -251,11 +265,13 @@ class PaperBoard(tk.Canvas):
         return photo
 
     def _place_pose(self, key, pose, state="normal"):
+        """Put one variant of a mark on the canvas."""
         tag = f"piece-{key[0]}-{key[1]}"
         self.create_image(*self._cell_center(key), image=self._mark_photo(key, pose), state=state,
                           tags=("piece", "pencil", tag, f"pose-{pose}", f"{tag}-pose-{pose}"))
 
     def _create_piece(self, key, symbol, images):
+        """Add a mark: an optional PNG picture, otherwise a pencil drawing."""
         image = images.get(symbol)
         if image is not None:
             self.create_image(*self._cell_center(key), image=image,
@@ -265,6 +281,7 @@ class PaperBoard(tk.Canvas):
         self._place_pose(key, 0)
 
     def _cache_poses(self, key):
+        """Prepare the other variants of a mark, hidden until the animation needs them."""
         if key in self._pose_cache or key not in self._pieces:
             return
         for pose in range(1, 4):
@@ -272,6 +289,7 @@ class PaperBoard(tk.Canvas):
         self._pose_cache.add(key)
 
     def _paint(self, key, progress=1.0):
+        """Show a mark drawn only up to the given progress."""
         if key not in self._pieces:
             return
         # Keep the partial frame alive while Tk shows it.
@@ -279,6 +297,10 @@ class PaperBoard(tk.Canvas):
         self.itemconfigure(f"piece-{key[0]}-{key[1]}-pose-0", image=self._drawing_photo)
 
     def render(self, board, images=None, *, animate=True, finished=False):
+        """Show a position and redraw only the cells that changed.
+
+        A single new mark is drawn with an animation; finished adds the winning line.
+        """
         images = images or {}
         size = self.winfo_width(), self.winfo_height()
         if min(size) <= 4:
@@ -361,6 +383,7 @@ class PaperBoard(tk.Canvas):
         self._wake()
 
     def _mark_last_move(self):
+        """Highlight the cell of the latest move."""
         # A faint wash in the mover's ink makes the latest move easy to find on 10x10.
         self.delete("last-move")
         if self._last_move is None:
@@ -373,12 +396,14 @@ class PaperBoard(tk.Canvas):
         self.tag_lower("last-move", "piece")
 
     def _win_image(self, progress=1.0):
+        """Winning line drawn up to the given progress."""
         left, top, width, height = self._win_box
         path = [(x - left, y - top, pressure) for x, y, pressure in self._win_points]
         # 2x supersampling is enough for a thick stroke and keeps per-frame cost low.
         return ink_image([path], (width, height), INKS["win"], self._win_width, progress, supersample=2)
 
     def _paint_win(self, progress):
+        """Show the winning line up to the given progress; zero hides it."""
         if not self._win_points:
             return
         progress = max(0, min(1, progress))
@@ -395,6 +420,7 @@ class PaperBoard(tk.Canvas):
                 self.itemconfigure(item, state="hidden")
 
     def _wake(self):
+        """Plan the next animation frame if there is anything to animate."""
         if self.animation_timer is None and self.winfo_viewable() and self.motion != "Off":
             if self._drawing or self._win_drawing is not None or self._pieces and (self.motion == "Always" or
                                                    time.monotonic() < self._boil_until):
@@ -402,6 +428,7 @@ class PaperBoard(tk.Canvas):
                 self.animation_timer = self._timer_owner.after(DRAW_FRAME_MS if drawing else 200, self._frame)
 
     def _frame(self):
+        """One animation step: a new mark, a change of variants, or the winning line."""
         self.animation_timer = None
         if not self.winfo_viewable() or self.motion == "Off":
             self.pause()
@@ -437,6 +464,7 @@ class PaperBoard(tk.Canvas):
         self._wake()
 
     def pause(self):
+        """Stop the animations and show all marks finished."""
         if self.animation_timer is not None:
             self._timer_owner.after_cancel(self.animation_timer)
             self.animation_timer = None
@@ -454,11 +482,13 @@ class PaperBoard(tk.Canvas):
         self._boil_until = 0.0
 
     def set_motion(self, mode):
+        """Choose when marks move: after a move, always or never."""
         self.pause()
         self.motion = mode if mode in MOTION_MODES else MOTION_MODES[0]
         self._wake()
 
     def preview(self, key, symbol=None):
+        """Sketch a mark in the cell under the mouse; None removes the sketch."""
         value = key, symbol
         if value == self._hover:
             return

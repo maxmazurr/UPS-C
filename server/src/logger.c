@@ -19,13 +19,22 @@ enum {
     MESSAGE_BYTES = 512,
     LINE_BYTES = 8 + 19 + 1 + MESSAGE_BYTES + 1,
     RECORD_BYTES = 1 + LINE_BYTES,
-    LOG_MAX_BYTES = 2 * 1024 * 1024
+    LOG_MAX_BYTES = 2 * 1024 * 1024,
+    LOG_ROTATE_RETRY_SECONDS = 1
 };
 _Static_assert(RECORD_BYTES <= PIPE_BUF, "logger records must fit atomically in a pipe");
 
 static int channel = -1;
 static pid_t writer_pid = -1;
 
+/* Whole monotonic seconds used to throttle retries after a failed rotation. */
+static time_t monotonic_sec(void)
+{
+    struct timespec now;
+    return clock_gettime(CLOCK_MONOTONIC, &now) == 0 ? now.tv_sec : 0;
+}
+
+/* Write the whole block, continuing after short writes and interrupting signals. */
 static bool write_all(int fd, const char *data, size_t size)
 {
     size_t written = 0;
@@ -42,6 +51,56 @@ static bool write_all(int fd, const char *data, size_t size)
     return true;
 }
 
+typedef struct {
+    int fd;
+    bool regular;
+    uint64_t bytes;
+    time_t retry_at;
+} LogFile;
+
+/* Append to the existing log. Only regular files can be rotated. */
+static LogFile open_log_file(void)
+{
+    LogFile file = { .fd = open("server.log", O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0666) };
+    struct stat st;
+    if (file.fd >= 0 && fstat(file.fd, &st) == 0 && S_ISREG(st.st_mode)) {
+        file.regular = true;
+        if (st.st_size > 0) file.bytes = (uint64_t)st.st_size;
+    }
+    return file;
+}
+
+/* Rotate before the next line would take server.log over 2 MiB. */
+static void rotate_log_if_needed(LogFile *file, size_t line_size)
+{
+    if (!file->regular || file->bytes == 0 || file->bytes + line_size <= LOG_MAX_BYTES) {
+        return;
+    }
+    time_t now = monotonic_sec();
+    if (now < file->retry_at) {
+        return;
+    }
+    if (rename("server.log", "server.log.1") < 0) {
+        /* Keep writing to the open file until rotation succeeds. */
+        file->retry_at = now + LOG_ROTATE_RETRY_SECONDS;
+        return;
+    }
+    close(file->fd);
+    *file = open_log_file();
+}
+
+/* The terminal still gets the record if the file is unavailable. */
+static void write_record(LogFile *file, int destination, const char *line, size_t size)
+{
+    rotate_log_if_needed(file, size);
+    if (file->fd >= 0 && write_all(file->fd, line, size)) {
+        file->bytes += size;
+    }
+    (void)write_all(destination, line, size);
+}
+
+/* Read records from the pipe in a separate process so a slow disk or
+ * terminal cannot block the server. Each record starts with an output flag. */
 static void logger_child(int read_fd, pid_t expected_parent)
 {
     /* The parent may exit between fork and prctl; check both cases. */
@@ -55,15 +114,12 @@ static void logger_child(int read_fd, pid_t expected_parent)
     (void)setsid();
     signal(SIGTERM, SIG_IGN);
     signal(SIGINT, SIG_IGN);
-    int file_fd = open("server.log", O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0666);
-    struct stat st;
-    bool regular_file = file_fd >= 0 && fstat(file_fd, &st) == 0 && S_ISREG(st.st_mode);
-    uint64_t file_bytes = regular_file && st.st_size > 0 ? (uint64_t)st.st_size : 0;
+
+    LogFile file = open_log_file();
     char input[PIPE_BUF];
     char line[LINE_BYTES];
     size_t line_size = 0;
-    bool have_destination = false;
-    bool to_stderr = false;
+    int destination = -1;
     bool discarding = false;
 
     for (;;) {
@@ -79,53 +135,33 @@ static void logger_child(int read_fd, pid_t expected_parent)
         }
         for (size_t i = 0; i < (size_t)count; ++i) {
             char value = input[i];
-            if (!have_destination) {
-                to_stderr = value == 1;
-                have_destination = true;
+            if (destination < 0) {
+                destination = value == 1 ? STDERR_FILENO : STDOUT_FILENO;
                 continue;
             }
+            if (line_size < sizeof(line)) {
+                line[line_size++] = value;
+            } else {
+                discarding = true;
+            }
+            if (value != '\n') continue;
+
             if (!discarding) {
-                if (line_size == sizeof(line)) {
-                    discarding = true;
-                } else {
-                    line[line_size++] = value;
-                }
+                write_record(&file, destination, line, line_size);
             }
-            if (value == '\n') {
-                if (!discarding && line_size > 0) {
-                    if (file_fd >= 0) {
-                        if (regular_file && file_bytes > 0 &&
-                            file_bytes + (uint64_t)line_size > (uint64_t)LOG_MAX_BYTES) {
-                            if (rename("server.log", "server.log.1") == 0) {
-                                close(file_fd);
-                                file_fd = open("server.log", O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0666);
-                                regular_file = file_fd >= 0 && fstat(file_fd, &st) == 0 && S_ISREG(st.st_mode);
-                                file_bytes = regular_file && st.st_size > 0 ? (uint64_t)st.st_size : 0;
-                            } else {
-                                /* Keep appending to the open log rather than truncating it. */
-                                regular_file = false;
-                            }
-                        }
-                        if (file_fd >= 0 && write_all(file_fd, line, line_size)) {
-                            file_bytes += (uint64_t)line_size;
-                        }
-                    }
-                    (void)write_all(to_stderr ? STDERR_FILENO : STDOUT_FILENO,
-                                    line, line_size);
-                }
-                have_destination = false;
-                line_size = 0;
-                discarding = false;
-            }
+            destination = -1;
+            line_size = 0;
+            discarding = false;
         }
     }
     close(read_fd);
-    if (file_fd >= 0) {
-        close(file_fd);
+    if (file.fd >= 0) {
+        close(file.fd);
     }
     _exit(0);
 }
 
+/* Wait at most attempts * 10 ms for the writer process to end. */
 static bool wait_for_writer(pid_t pid, int attempts)
 {
     for (int i = 0; i < attempts; ++i) {
@@ -142,6 +178,8 @@ static bool wait_for_writer(pid_t pid, int attempts)
     return false;
 }
 
+/* Create the pipe and fork the writer process. The server's end of the pipe is
+ * nonblocking, so logging never waits. If this fails, the server runs without a log. */
 void logger_init(void)
 {
     if (channel >= 0 || writer_pid > 0) {
@@ -189,6 +227,7 @@ void logger_init(void)
     writer_pid = child;
 }
 
+/* Close the pipe, let the writer finish the remaining records and wait for its end. */
 void logger_shutdown(void)
 {
     if (channel >= 0) {
@@ -207,6 +246,8 @@ void logger_shutdown(void)
     writer_pid = -1;
 }
 
+/* Build one record (output flag, level, time, message) and write it
+ * with a single call, so records in the pipe are never mixed or split. */
 static void log_line(const char *level, const char *message, bool to_stderr)
 {
     if (channel < 0) {
@@ -243,21 +284,25 @@ static void log_line(const char *level, const char *message, bool to_stderr)
     }
 }
 
+/* Normal events; printed to stdout. */
 void logger_info(const char *message)
 {
     log_line("INFO", message, false);
 }
 
+/* Rejected input and problems the server recovers from; printed to stdout. */
 void logger_warn(const char *message)
 {
     log_line("WARN", message, false);
 }
 
+/* Problems that stop the server or prevent its start; printed to stderr. */
 void logger_error(const char *message)
 {
     log_line("ERROR", message, true);
 }
 
+/* One line for each player or room change: EVENT user=NAME room=ROOM. */
 void logger_event(const char *event, const char *login, const char *room)
 {
     if (channel < 0) return;

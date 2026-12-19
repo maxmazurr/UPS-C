@@ -13,7 +13,10 @@ BOARD_SIZE = 10
 
 
 class GameState:
+    """The client's copy of the room and the game, changed by server messages."""
+
     def __init__(self) -> None:
+        """No room, an empty board and no symbol yet."""
         self.board: list[list[str | None]] = [[None] * BOARD_SIZE for _ in range(BOARD_SIZE)]
         self.symbol: str | None = None
         self.turn: str | None = None
@@ -34,6 +37,7 @@ class GameState:
         self._restore_board: list[list[str | None]] | None = None
 
     def clear_board(self) -> None:
+        """Remove all marks together with the turn, the sent move and the timer."""
         self.board = [[None] * BOARD_SIZE for _ in range(BOARD_SIZE)]
         self.turn = None
         self.pending_move = None
@@ -42,15 +46,18 @@ class GameState:
         self.clear_timer()
 
     def clear_timer(self) -> None:
+        """Forget the countdown."""
         self.timer_kind = self.timer_symbol = ""
         self.timer_deadline = None
 
     def timer_seconds(self) -> int | None:
+        """Seconds left on the current countdown, rounded up, or None."""
         if self.timer_deadline is None:
             return None
         return max(0, math.ceil(self.timer_deadline - time.monotonic()))
 
     def enter_room(self, name: str) -> None:
+        """Start from a clean state in a newly joined room."""
         self.clear_board()
         self.room_id = -1
         self.room_name = name
@@ -64,6 +71,7 @@ class GameState:
         self.result_reason = ""
 
     def is_my_turn(self) -> bool:
+        """True if the player may move: running game, own turn, opponent present, time left."""
         return (
             self.phase == "ACTIVE"
             and self.room_name != "GENERAL"
@@ -76,6 +84,7 @@ class GameState:
         )
 
     def can_move(self, row: int, column: int) -> bool:
+        """Check a move before it is sent: own turn, an empty cell, no move waiting."""
         return (
             0 <= row < BOARD_SIZE
             and 0 <= column < BOARD_SIZE
@@ -85,19 +94,14 @@ class GameState:
         )
 
     def set_pending_move(self, row: int, column: int) -> None:
+        """Remember the sent move until the server answers."""
         if not self.can_move(row, column):
             raise ValueError("move is not currently allowed")
         self.pending_move = (row, column)
 
     @staticmethod
-    def _next_turn(board: list[list[str | None]]) -> str:
-        """Check a complete position, including a row-ordered RESTORE snapshot."""
-        crosses = sum(row.count("X") for row in board)
-        noughts = sum(row.count("O") for row in board)
-        if crosses not in (noughts, noughts + 1):
-            raise ValueError("board has an impossible number of moves")
-        if crosses + noughts == BOARD_SIZE * BOARD_SIZE:
-            raise ValueError("turn announced on a full board")
+    def _has_five(board: list[list[str | None]]) -> bool:
+        """True if either player already has five marks in a row."""
         for row in range(BOARD_SIZE):
             for column in range(BOARD_SIZE):
                 symbol = board[row][column]
@@ -108,7 +112,20 @@ class GameState:
                             0 <= column + 4 * dc < BOARD_SIZE and
                             all(board[row + i * dr][column + i * dc] == symbol
                                 for i in range(1, 5))):
-                        raise ValueError("turn announced after a winning move")
+                        return True
+        return False
+
+    @classmethod
+    def _next_turn(cls, board: list[list[str | None]]) -> str:
+        """Check a complete position, including a row-ordered RESTORE snapshot."""
+        crosses = sum(row.count("X") for row in board)
+        noughts = sum(row.count("O") for row in board)
+        if crosses not in (noughts, noughts + 1):
+            raise ValueError("board has an impossible number of moves")
+        if crosses + noughts == BOARD_SIZE * BOARD_SIZE:
+            raise ValueError("turn announced on a full board")
+        if cls._has_five(board):
+            raise ValueError("turn announced after a winning move")
         return "X" if crosses == noughts else "O"
 
     def apply(self, event: ServerEvent) -> None:
@@ -122,6 +139,11 @@ class GameState:
         log_game_event(event, self)
 
     def _apply(self, event: ServerEvent) -> None:
+        """Update the state according to the kind of event.
+
+        After a reconnect the server sends RESTORE, all marks and TURN. The marks are
+        collected in _restore_board and shown only if TURN agrees with the position.
+        """
         data = event.data
         kind = event.kind
         if kind == "state":
@@ -190,10 +212,17 @@ class GameState:
             self.turn = symbol
             return
         if kind == "timer":
-            if self.phase not in ("ACTIVE", "PAUSED"):
-                return
-            self.timer_kind = str(data["timer"])
-            self.timer_symbol = str(data["symbol"])
+            if (self.room_name == "GENERAL" or self.phase not in ("ACTIVE", "PAUSED")
+                    or self.symbol is None or self._restore_expected or self._restore_board is not None):
+                raise ValueError("TIMER outside a started or restored game")
+            timer_kind = str(data["timer"])
+            timer_symbol = str(data["symbol"])
+            if timer_kind == "TURN" and (self.phase != "ACTIVE" or self.turn != timer_symbol):
+                raise ValueError("TURN timer does not match the current turn")
+            if timer_kind == "RECONNECT" and (self.phase != "PAUSED" or timer_symbol == self.symbol):
+                raise ValueError("RECONNECT timer does not match the paused player")
+            self.timer_kind = timer_kind
+            self.timer_symbol = timer_symbol
             self.timer_deadline = time.monotonic() + int(data["milliseconds"]) / 1000
             return
         if kind == "update":
@@ -225,11 +254,23 @@ class GameState:
                     self.pending_move = None
             return
         if kind == "end":
+            result_kind = str(data["result"])
+            if result_kind == "DRAW":
+                if (self.room_name == "GENERAL" or self.phase != "ACTIVE"
+                        or self.symbol is None or self._restore_expected or self._restore_board is not None):
+                    raise ValueError("DRAW outside an active game")
+                if (any(cell is None for row in self.board for cell in row)
+                        or self._has_five(self.board)):
+                    raise ValueError("DRAW on an incomplete or won board")
+            elif (self._restore_board is not None
+                  or (self.room_name != "GENERAL" and self.phase == "WAITING")):
+                raise ValueError("game result outside a started game")
             self.clear_timer()
+            self._restore_expected = False
             self.result_reason = str(data.get("reason", ""))
-            if data["result"] == "CANCEL":
+            if result_kind == "CANCEL":
                 self.result = "Game annulled"
-            elif data["result"] == "DRAW":
+            elif result_kind == "DRAW":
                 self.result = "Ничья"
             else:
                 winner = str(data["symbol"])

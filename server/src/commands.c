@@ -5,6 +5,11 @@
 #include <stdio.h>
 #include <string.h>
 
+/* Command handlers. Each returns NULL when it is done, or the
+ * error code that process_frames sends back as a rejection. */
+
+/* 00 REGISTER: create an account, one per connection.
+ * It is deleted if it is not used within 30 s. */
 static const char *register_user(Server *server, Connection *client, Field *fields, size_t count) {
     if (client->session) return "USER_ALREADY_LOGGED_IN";
     if (count != 3 || !field_valid(fields[0], 32) || !field_valid(fields[1], 128) ||
@@ -15,7 +20,11 @@ static const char *register_user(Server *server, Connection *client, Field *fiel
     size_t accounts = 0;
     for (size_t i = 0; i < server->user_capacity; ++i) {
         User *user = &server->users[i];
-        if (!user->used) { if (!available) available = user; continue; }
+        if (!user->used) {
+            if (!available)
+                available = user;
+            continue;
+        }
         if (field_equal(fields[0], user->login)) return "USER_ALREADY_EXISTS";
         if (!user->guest) ++accounts;
     }
@@ -88,6 +97,8 @@ static const char *attach_session(Server *server, Connection *client, User *user
     return NULL;
 }
 
+/* 01 LOGIN: enter with a registered name and
+ * password, also to return to a kept session. */
 static const char *login_user(Server *server, Connection *client, Field *fields, size_t count) {
     if (count != 2 || !field_valid(fields[0], 32) || !field_valid(fields[1], 128))
         return "INVALID_MESSAGE_FORMAT";
@@ -104,6 +115,9 @@ static const char *login_user(Server *server, Connection *client, Field *fields,
     return attach_session(server, client, user, OP_LOGIN);
 }
 
+/* 07 GUEST: enter with a name and a random key of 64 hex
+ * digits, without registration. The same name and key return
+ * to the kept session; with another key the name is taken. */
 static const char *join_guest(Server *server, Connection *client, Field *fields, size_t count) {
     if (count != 2 || !field_valid(fields[0], 32) || fields[1].size != 64)
         return "INVALID_MESSAGE_FORMAT";
@@ -117,8 +131,12 @@ static const char *join_guest(Server *server, Connection *client, Field *fields,
     User *available = NULL;
     for (size_t i = 0; i < server->user_capacity; ++i) {
         User *user = &server->users[i];
-        if (!user->used) { if (!available) available = user; }
-        else if (field_equal(fields[0], user->login)) {
+        if (!user->used) {
+            if (!available)
+                available = user;
+            continue;
+        }
+        if (field_equal(fields[0], user->login)) {
             if (!user->guest || !field_equal(fields[1], user->password)) return "NAME_IN_USE";
             return attach_session(server, client, user, OP_GUEST);
         }
@@ -134,6 +152,7 @@ static const char *join_guest(Server *server, Connection *client, Field *fields,
     return error;
 }
 
+/* 03 JOIN and 04 LEAVE: enter or leave the room with the given name. */
 static const char *change_room(Server *server, Connection *client, int opcode, Field *fields, size_t count) {
     if (count != 1 || !field_valid(fields[0], 16)) return "INVALID_MESSAGE_FORMAT";
     if (!session_online(client->session)) return "UNAUTHORIZED";
@@ -161,6 +180,7 @@ static const char *change_room(Server *server, Connection *client, int opcode, F
     return NULL;
 }
 
+/* 05 READY: mark the player as ready. The match itself is started by server_tick. */
 static const char *ready(Server *server, Connection *client, size_t count) {
     if (count != 1) return "INVALID_MESSAGE_FORMAT";
     Session *session = client->session;
@@ -177,6 +197,8 @@ static const char *ready(Server *server, Connection *client, size_t count) {
     return NULL;
 }
 
+/* 05 MOVE;row;column: check the move, show it to
+ * both players, then end the match or pass the turn. */
 static const char *move(Server *server, Connection *client, Field *fields, size_t count) {
     if (count != 3) return "INVALID_MESSAGE_FORMAT";
     int row, column;
@@ -207,16 +229,14 @@ static const char *move(Server *server, Connection *client, Field *fields, size_
         room_reset(server, room);
     } else {
         game_switch_turn(&room->game);
-        room->turn_deadline = server->now + TURN_SECONDS;
-        room->turn_remaining = TURN_SECONDS;
-        snprintf(payload, sizeof(payload), "TURN;%c", room->game.turn);
-        room_broadcast(server, room, payload);
-        for (int i = 0; i < 2; ++i) room_send_timer(server, room->players[i]);
+        room_begin_turn(server, room);
     }
     server_reply(server, client, OP_GAME, true, "MOVE_OK");
     return NULL;
 }
 
+/* Check the payload and pass it to the handler of its opcode. Control
+ * characters are rejected and room commands are rate limited. */
 const char *command_process(Server *server, Connection *client, int opcode,
                             const char *payload, size_t length) {
     if (session_online(client->session)) room_check_timeout(server, client->session->room);

@@ -2,6 +2,7 @@
 
 #include <string.h>
 
+/* Clear the board; X always moves first. */
 void game_start(Game *game) {
     memset(game->board, ' ', sizeof(game->board));
     game->turn = 'X';
@@ -9,19 +10,24 @@ void game_start(Game *game) {
     game->paused = false;
 }
 
+/* Finish the match but keep the final board. */
 void game_end(Game *game) {
     game->active = false;
     game->paused = false;
 }
 
+/* Reject moves until game_resume, for example while a player is offline. */
 void game_pause(Game *game) {
     if (game->active) game->paused = true;
 }
 
+/* Continue a paused match with the same board and turn. */
 void game_resume(Game *game) {
     if (game->active) game->paused = false;
 }
 
+/* Place a mark if the match is running, it is the player's turn and the cell is
+ * empty. The turn is not switched here, so the caller can check for a win first. */
 bool game_make_move(Game *game, char player, int row, int column) {
     if (!game->active || game->paused || (player != 'X' && player != 'O') ||
         player != game->turn || row < 0 || row >= GAME_BOARD_SIZE ||
@@ -32,10 +38,14 @@ bool game_make_move(Game *game, char player, int row, int column) {
     return true;
 }
 
+/* Pass the turn to the other player. */
 void game_switch_turn(Game *game) {
     game->turn = game->turn == 'X' ? 'O' : 'X';
 }
 
+/* Count marks from every cell in four directions: right, down
+ * and both diagonals down. The opposite directions are covered
+ * because the scan also starts at the other end of a line. */
 bool game_has_won(const Game *game, char player) {
     if (player != 'X' && player != 'O') return false;
     static const int directions[4][2] = {{0, 1}, {1, 0}, {1, 1}, {1, -1}};
@@ -60,6 +70,7 @@ bool game_has_won(const Game *game, char player) {
     return false;
 }
 
+/* No empty cell is left, so without a winner the match is a draw. */
 bool game_is_full(const Game *game) {
     for (int row = 0; row < GAME_BOARD_SIZE; ++row)
         for (int col = 0; col < GAME_BOARD_SIZE; ++col)

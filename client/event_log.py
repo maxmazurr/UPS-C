@@ -13,24 +13,32 @@ logger.setLevel(logging.INFO)
 
 
 class _ConsoleHandler(logging.StreamHandler):
+    """Console output, used when the log file is not available."""
+
     def handleError(self, record):
+        """Ignore a failed write."""
         # A closed console must not terminate a GUI or network callback either.
         pass
 
 
 class _FileHandler(RotatingFileHandler):
+    """Log file that gives way to the console after the first write error."""
+
     def __init__(self, path, fallback):
+        """Keep the current file and two older ones, each up to 1 MiB."""
         super().__init__(path, maxBytes=1024 * 1024, backupCount=2, encoding="utf-8")
         self.fallback = fallback
         self.failed = False
 
     def emit(self, record):
+        """Write a record to the file, or to the console if the file has failed."""
         if self.failed:
             self.fallback.emit(record)
         else:
             super().emit(record)
 
     def handleError(self, record):
+        """Report the failed file once and continue on the console."""
         self.failed = True
         self.fallback.emit(logging.LogRecord(logger.name, logging.WARNING, __file__, 0,
                                             "log_unavailable; using console", (), None))
@@ -38,6 +46,7 @@ class _FileHandler(RotatingFileHandler):
 
 
 def close_logging() -> None:
+    """Close the journal; later messages are ignored."""
     for handler in logger.handlers[:]:
         logger.removeHandler(handler)
         try:

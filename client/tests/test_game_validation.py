@@ -135,6 +135,45 @@ class ServerMoveValidation(unittest.TestCase):
             apply(game, "STATE;-1;GENERAL;0;;0;NONE;WAITING")
             self.assertIsNotNone(game.result)
 
+    def test_timer_and_draw_must_match_game_state(self):
+        waiting = GameState()
+        waiting.enter_room("Lobby1")
+        self.rejected(waiting, "TIMER;TURN;X;60000")
+        self.rejected(waiting, "END;DRAW")
+        self.rejected(waiting, "END;WIN;X")
+
+        game = started()
+        # Wrong player's TURN timer and RECONNECT timer while active are rejected.
+        self.rejected(game, "TIMER;TURN;O;0")
+        self.rejected(game, "TIMER;RECONNECT;O;60000")
+        # Draw on an empty or partial board is rejected.
+        self.rejected(game, "END;DRAW")
+        apply(game, "UPDATE;0;0;X")
+        apply(game, "TURN;O")
+        self.rejected(game, "END;DRAW")
+        # While paused, TURN timer and own RECONNECT timer are rejected.
+        apply(game, "1;OPP_SHORT_LOSS")
+        self.rejected(game, "TIMER;TURN;O;50000")
+        self.rejected(game, "TIMER;RECONNECT;X;60000")
+        apply(game, "TIMER;RECONNECT;O;60000")
+
+        # A full 10x10 board without five in a row accepts END;DRAW.
+        draw_game = started()
+        pattern = [["X" if (r + c // 2) % 2 == 0 else "O" for c in range(10)] for r in range(10)]
+        draw_game.board = pattern
+        draw_game.turn = None
+        apply(draw_game, "END;DRAW")
+        self.assertEqual(draw_game.phase, "FINISHED")
+        self.assertEqual(draw_game.result, "Ничья")
+
+        # A full board that already contains five in a row rejects END;DRAW.
+        won_full = started()
+        won_full.board = [row[:] for row in pattern]
+        for c in range(5):
+            won_full.board[0][c] = "X"
+        won_full.turn = None
+        self.rejected(won_full, "END;DRAW")
+
 
 if __name__ == "__main__":
     unittest.main()
