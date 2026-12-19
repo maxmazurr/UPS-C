@@ -134,7 +134,7 @@
   \end{tabular}
 
   \vspace{1.4cm}
-  {\large ver. 12.\,12.\,2026}
+  {\large ver. 19.\,12.\,2026}
   \vspace*{0.4cm}
 \end{titlepage}
 
@@ -158,7 +158,7 @@ Tato dokumentace popisuje návrh, komunikační protokol, implementaci a postup 
 
 Řešení se skládá ze dvou nezávislých aplikací:
 \begin{itemize}
-  \item \textbf{Server (\code{TicTacToeServer})} -- napsaný v jazyce \textbf{C11} pro GNU/Linux s využitím výhradně standardních BSD socketů a POSIX rozhraní (\code{poll()}, neblokující I/O, bez externích síťových nebo serializačních knihoven). Souběžně obsluhuje konfigurovatelný počet herních místností (1--32) a hráčů (1--1024).
+  \item \textbf{Server (\code{TicTacToeServer})} -- napsaný v jazyce \textbf{C11} pro GNU/Linux s využitím BSD socketů a rozhraní POSIX (\code{poll()}, neblokující I/O, bez externích síťových nebo serializačních knihoven). Souběžně obsluhuje konfigurovatelný počet herních místností (1--32) a hráčů (1--1024).
   \item \textbf{Klient (\code{client/app.py})} -- napsaný v jazyce \textbf{Python 3.10+} pro GNU/Linux a MS Windows. Veškerou síťovou komunikaci i parsování rámců řeší vlastní kód nad standardními moduly \code{socket} a \code{select}. Grafické uživatelské rozhraní je vykreslováno nad Tk (\code{CustomTkinter} + \code{Pillow}) ve stylu školního čtverečkovaného sešitu.
 \end{itemize}
 
@@ -178,9 +178,9 @@ Po úspěšném připojení a přihlášení se hráč ocitá v hlavním lobby (
 Hráč si zvolí libovolnou neplnou místnost a vstoupí do její čekárny (\code{WAITING}). V čekárně oba hráči potvrdí svou připravenost (\code{READY}); jakmile jsou oba hráči současně online a připraveni, server zahájí novou partii (\code{ACTIVE}). Během partie platí následující časové limity řízené monotónními hodinami serveru:
 \begin{itemize}
   \item \textbf{Čas na tah (60\,s):} každý tah musí být proveden do 60\,s od zahájení partie nebo od předchozího platného tahu. Při vypršení času je partie zrušena z důvodu neaktivity (\code{RESULT;\allowbreak CANCEL;\allowbreak INACTIVE;\allowbreak <symbol>}). Keepalive zprávy \code{PING} ani odmítnuté tahy časovač tahu neprodlužují.
-  \item \textbf{Krátkodobý výpadek (0--60\,s):} při neočekávaném ukončení spojení (TCP \code{FIN}/\code{RST}) nebo při 30\,s komunikačního ticha přejde relace do stavu \code{SHORT\_LOSS} a aktivní partie se pozastaví (\code{PAUSED}). Zbývající čas aktuálního tahu se zmrazí, soupeř je informován zprávou \code{OPP\_SHORT\_LOSS} a klient vypadlého hráče se automaticky pokouší obnovit spojení bez zásahu uživatele. Pokud se hráč vrátí do 60\,s, partie plynule pokračuje se zbývajícím časem tahu a kompletní obnovou hrací plochy.
-  \item \textbf{Dlouhodobý výpadek ($\ge$ 60\,s):} nevrátí-li se vypadlý hráč do 60\,s od zjištění výpadku, server aktivní partii ukončí kontumační výhrou přítomného soupeře (\code{RESULT;\allowbreak WIN;\allowbreak <symbol>;\allowbreak DISCONNECTED}; jsou-li offline oba, partie je zrušena přes \code{RESULT;\allowbreak CANCEL;\allowbreak DISCONNECTED}), oba hráče vrátí do hlavního lobby a zmeškaný výsledek uloží vypadlému hráči do pole \code{pending\_end}. Klient po 60\,s ukončí automatické pokusy a vyžaduje ruční potvrzení znovupřipojení uživatelem (\emph{Reconnect}) s viditelným hlášením o dlouhodobé nedostupnosti.
-  \item \textbf{Retence relace (120\,s) a návrat do lobby:} relace odpojeného hráče je držena 120\,s od výpadku. Obnoví-li se spojení v intervalu 60--120\,s, server hráči doručí zmeškaný výsledek a vrátí jej do lobby. Po skončení libovolné partie (výhra, remíza, odchod, vypršení času) jsou oba hráči automaticky vráceni do hlavního lobby a mohou ihned hrát další partie bez restartu klienta či serveru.
+  \item \textbf{Krátkodobý výpadek (do 60\,s).} Při ztrátě spojení (TCP \code{FIN}/\code{RST}) nebo po 30\,s bez platného příkazu přejde relace do stavu \code{SHORT\_LOSS}. Server pozastaví rozehranou partii (\code{PAUSED}), uloží zbývající čas tahu a oznámí soupeři \code{OPP\_SHORT\_LOSS}. Klient se pokouší spojení automaticky obnovit. Jakmile jsou oba hráči znovu online, pokračují se zbývajícím časem tahu.
+  \item \textbf{Dlouhodobý výpadek (od 60\,s).} Pokud se hráč do 60\,s od zjištění výpadku serverem nevrátí, rozehranou partii vyhrává připojený soupeř. Jsou-li oba hráči offline, server partii zruší bez vítěze. Klient měří vlastní 60s lhůtu od zjištění ztráty spojení. Po jejím uplynutí může hráč další pokus spustit tlačítkem \emph{Reconnect}.
+  \item \textbf{Uchování relace (120\,s).} Server uchová relaci 120\,s od zjištění výpadku. Pokud mezitím partie skončila, po přihlášení doručí uložený výsledek a stav hlavního lobby. V čekárně bez rozehrané partie zůstává místo rezervované až do vypršení relace. Po skončení partie mohou hráči v lobby zahájit další hru bez restartu aplikace.
 \end{itemize}
 
 % ============================================================================
@@ -196,7 +196,7 @@ Komunikace probíhá nad jedním trvalým TCP spojením pro každého klienta. V
 
 \begin{table}[H]
   \centering
-  \caption{Binární/bajtová struktura protokolu na drátě (ASCII kódování).}
+  \caption{Struktura rámce textového protokolu (všechna pole jsou znaky ASCII).}
   \label{tab:frame-layout}
   \begin{tabular}{@{}lllp{7.3cm}@{}}
     \toprule
@@ -213,7 +213,7 @@ Komunikace probíhá nad jedním trvalým TCP spojením pro každého klienta. V
 
 \textbf{Záměrná asymetrie koncového znaku \code{LF}:} klientské požadavky \emph{neobsahují} koncový znak nového řádku (případný znak \code{\textbackslash n} zaslaný po požadavku, např. z nástroje \code{nc}, je při čtení další hlavičky odmítnut jako chybný rámec, avšak odpověď na předchozí platný požadavek je před uzavřením spojení ještě doručena). Server za každý svůj rámec připojuje přesně jeden bajt \code{0x0A}, který se nezapočítává do pole \code{LENGTH}; přijímající klient musí tento znak po přečtení $L$ bajtů těla povinně zkonzumovat.
 
-\begin{lstlisting}[caption={Ukázky syrových rámců protokolu (směr C$\to$S bez LF, S$\to$C ukončeno LF).},label={lst:frames}]
+\begin{lstlisting}[basicstyle=\ttfamily\footnotesize,caption={Ukázky syrových rámců protokolu (směr C$\to$S bez LF, S$\to$C ukončeno LF).},label={lst:frames}]
 C->S: HHTTT070070Alice;0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
 S->C: HHTTT0700101;GUEST_OK\n
 S->C: HHTTT050034STATE;-1;GENERAL;0;;0;NONE;WAITING\n
@@ -227,7 +227,7 @@ C->S: HHTTT060004PING
 S->C: HHTTT0600061;PONG\n
 \end{lstlisting}
 
-\textbf{Klidový režim a reakce na požadavky:} pokud neprobíhá žádná akce, server ani klient neposílají zbytečný provoz -- výjimkou je pravidelný keepalive \code{PING} (klient odesílá každých 5\,s; server odpovídá \code{1;PONG}). Každý platný i neplatný klientský požadavek vyvolá odpověď se stejným operačním kódem ve tvaru \code{1;<VÝSLEDEK>} (úspěch) nebo \code{0;<CHYBA>} (odmítnutí). Nevyžádané zprávy (aktualizace lobby a herní události) mohou dorazit kdykoli; klient proto nesmí předpokládat, že bezprostředně následující rámec je odpovědí na poslední odeslaný příkaz.
+\textbf{Provoz v klidu a odpovědi serveru.} Přihlášený klient odesílá každých 5\,s zprávu \code{PING}, na kterou server odpovídá \code{1;PONG}. Odpověď na zpracovaný příkaz má stejný opkód jako požadavek a tělo \code{1;<výsledek>} při úspěchu nebo \code{0;<chyba>} při odmítnutí. Při poškození hlavičky server chybovou odpověď nevytváří. Nevyžádané zprávy, například aktualizace lobby nebo herní události, mohou dorazit i před odpovědí na poslední příkaz.
 
 \subsection{Datové typy, omezení vstupních hodnot a validace}
 Veškeré hodnoty jsou přenášeny jako čistý ASCII text. Pole jsou oddělena středníkem (\code{;}) s přesným počtem položek -- přebytečná pole, koncové oddělovače, řídicí bajty (\code{< 0x20} a \code{0x7F}) ani nulové bajty nejsou přípustné. Tabulka~\ref{tab:field-limits} shrnuje syntaktická a doménová omezení všech polí.
@@ -255,7 +255,7 @@ Veškeré hodnoty jsou přenášeny jako čistý ASCII text. Pole jsou oddělena
 
 \textbf{Ochrana na straně serveru:}
 \begin{itemize}
-  \item \textbf{Nevalidní rámcování:} poškozený prefix \code{HHTTT}, nečíselný opcode/délka, přetečení vstupního bufferu nebo nedokončení započatého rámce do 10\,s okamžitě zastaví další čtení (\code{stop\_reading()}), odešle případné již zařazené odpovědi na předchozí platné příkazy a uzavře spojení.
+  \item \textbf{Nevalidní rámcování:} při poškozeném prefixu \code{HHTTT} nebo nečíselném opkódu či délce server okamžitě zastaví další čtení (\code{stop\_reading()}), odešle již zařazené odpovědi na předchozí platné příkazy a uzavře spojení. Při přetečení vstupního bufferu nebo nedokončení započatého rámce do 10\,s uzavře spojení ihned, bez dalšího odesílání.
   \item \textbf{Počítadlo chybných příkazů (\code{INVALID\_MESSAGE\_LIMIT = 3}):} každý odmítnutý příkaz (syntakticky neplatná data, příkaz ve špatném stavu hry, neplatný tah, překročení limitu dotazů) zvýší čítač spojení. Po třetí chybě server zařadí chybovou odpověď \code{0;<CODE>}, zastaví čtení a po odeslání fronty klienta odpojí.
   \item \textbf{Omezení četnosti (rate limiting):} příkazy \code{LIST}, \code{JOIN} a \code{LEAVE} sdílejí token bucket na spojení o rychlosti \textbf{12 požadavků/s} (burst 12). Překročení vrací \code{0;RATE\_LIMITED} (započítává se do limitu 3 chyb). \code{PING} a herní příkazy limit nespotřebovávají.
   \item \textbf{Slučování rozesílání seznamu místností:} nevyžádané aktualizace \code{MENU} jsou slučovány s maximální frekvencí 4\,Hz (interval 250\,ms) a v odesílací frontě pomalého klienta nahrazuje novější snímek starší dosud neodeslaný snímek. Explicitní odpovědi na \code{02 LIST} se nikdy neslučují ani nepřepisují.
@@ -265,15 +265,17 @@ Veškeré hodnoty jsou přenášeny jako čistý ASCII text. Pole jsou oddělena
 Klient (\code{protocol.py}, \code{model.py}) ověřuje jak syntaktickou korektnost rámců včetně povinného koncového \code{LF}, tak sémantickou platnost přechodů herního stavového automatu:
 \begin{itemize}
   \item \code{START} je přípustný pouze v místnosti při spouštění nové partie; běžný \code{UPDATE} pouze v aktivní nepozastavené hře, pro symbol aktuálně na tahu a na prázdné pole.
-  \item Každý přijatý \code{UPDATE} spotřebuje oznámený \code{TURN} (dva \code{UPDATE} bez mezičlánku \code{TURN} jsou odmítnuty); \code{TURN} musí odpovídat paritě počtu znaků \code{X} a \code{O} a nesmí pokračovat po výhře ani na zaplněné ploše.
-  \item Při obnově partie (\code{RESTORE}) server odesílá obsazené buňky \code{UPDATE} v řádkovém pořadí a klient je ukládá do dočasného stagingu (ověřuje souřadnice, symboly a unikátnost polí) a zapíše je do modelu až po validaci celé pozice a navazujícího \code{TURN}.
+  \item Při běžné hře připadá na jeden \code{TURN} nejvýše jeden \code{UPDATE}. Další \code{TURN} musí odpovídat počtu symbolů \code{X} a \code{O} na desce. Po výhře nebo zaplnění desky už další tah není povolen.
+  \item Po \code{RESTORE} může následovat více zpráv \code{UPDATE} za sebou. Server posílá obsazená pole po řádcích. Klient ověří souřadnice, symboly a jedinečnost polí, sestaví dočasnou desku a převezme ji až po ověření pozice a navazující zprávy \code{TURN}.
   \item Jakékoli porušení formátu nebo stavového automatu na straně serveru vyvolá výjimku \code{ProtocolError} (potomek \code{ValueError}) nebo \code{ValueError}, okamžitě uzavře TCP spojení, zneplatní již zařazené navazující události z téhož spojení a zobrazí uživateli chybové hlášení s možností návratu do menu i ručního znovupřipojení.
 \end{itemize}
 
 \subsection{Klientské požadavky a režimy přihlášení}
 Kompletní přehled klientských požadavků implementovaných serverem uvádí tabulka~\ref{tab:opcodes}.
 
-\textbf{Režim hosta (\code{07 GUEST}) jako výchozí autentizace GUI klienta:} uživatel zadává pouze přezdívku a adresu/port serveru. Klient pomocí kryptograficky bezpečného generátoru operačního systému (\code{secrets.token\_hex(32)}) vytvoří 256bitový klíč a \emph{atomicky jej uloží} na disk (\code{\textasciitilde/.tictactoe/session.json}) ještě před odesláním prvního požadavku. Každý opakovaný pokus po ztrátě potvrzení nebo restartu klienta odešle stejnou dvojici \code{name;key}. Volné jméno atomicky založí záznam hosta a relaci; obsazené jméno s jiným klíčem vrátí \code{NAME\_IN\_USE}; stejný klíč na jiném aktivním spojení vrátí \code{SESSION\_IN\_USE}. Hostovská identita má vyhrazený prostor oddělený od legacy účtů (1 slot na relaci) a uvolní se při konečné expiraci relace (120\,s). Příkazy \code{00}/\code{01} zůstávají plně funkční pro zpětnou kompatibilitu a testy.
+\textbf{Přihlášení hosta (\code{07 GUEST}).} Hráč zadá přezdívku, adresu serveru a port. Pro novou kombinaci těchto údajů klient vygeneruje 256bitový klíč pomocí \code{secrets.token\_hex(32)}. Před prvním požadavkem jej atomicky uloží do souboru \code{\textasciitilde/.tictactoe/session.json}. Uchovává až osm posledních kombinací a pro každou při opakovaném připojení použije její uložený klíč. Po odmítnutí \code{NAME\_IN\_USE} odstraní pouze záznam pro danou kombinaci.
+
+Volné jméno založí hosta a relaci. Jméno obsazené jiným klíčem vrací \code{NAME\_IN\_USE}, stejný klíč na jiném aktivním spojení vrací \code{SESSION\_IN\_USE}. Po vypršení relace server jméno hosta uvolní. Příkazy \code{00} a \code{01} zůstávají dostupné pro starší klienty a testy.
 
 \textbf{Struktura seznamu místností (\code{02 MENU}):}
 \begin{lstlisting}[caption={Gramatika zprávy \code{MENU} (opkód \code{02}).}]
@@ -296,7 +298,7 @@ kde \code{<id>} je index místnosti \code{0..(lobbies\_count-1)}, \code{<count>}
     \code{03} & \code{<roomName>} & \code{1;JOIN\_OK} & Vstup do zvolené místnosti (následováno \code{STATE} oběma hráčům a aktualizací \code{MENU}). \\
     \code{04} & \code{<roomName>} & \code{1;LEAVE\_OK} & Opuštění místnosti (v čekárně zůstává druhý hráč jako \code{X}; v partii kontumace soupeři). \\
     \code{05} & \code{READY} & \code{1;READY\_OK} & Označení připravenosti v čekárně; při připravenosti obou online hráčů start partie. \\
-    \code{05} & \code{MOVE;<row>;<col>} & \code{1;MOVE\_OK} & Položení tahu na pole \code{(row, col)} $\in [0,9]^2$; předchází rozeslání \code{UPDATE}/\code{TURN}/\code{TIMER} nebo \code{END}. \\
+    \code{05} & \code{MOVE;<row>;<col>} & \code{1;MOVE\_OK} & Po platném tahu server nejprve rozešle \code{UPDATE}, poté \code{TURN} a \code{TIMER} nebo konec partie. Teprve pak potvrdí tah odesílateli. \\
     \code{06} & \code{PING} & \code{1;PONG} & Udržování spojení a obnovení 30s časovače nečinnosti (neprodlužuje auth ani tah). \\
     \code{07} & \code{<name>;<64-hex>} & \code{1;GUEST\_OK} & Výchozí vstup hosta nebo atomická obnova jeho držené relace dle 256bitového klíče. \\
     \bottomrule
@@ -314,7 +316,7 @@ Všechny asynchronní herní a stavové události zasílá server pod opkódem \
     \toprule
     \textbf{Tělo zprávy (opkód \code{05})} & \textbf{Význam a okamžik odeslání} \\
     \midrule
-    \code{STATE;id;name;sR;opp;oR;oSt;ph} & Úplný snímek místnosti: \code{id} (\code{-1} pro lobby), \code{name} (\code{GENERAL} nebo \code{LobbyN}), vlastní připravenost \code{sR} (\code{0}/\code{1}), přezdívka soupeře \code{opp}, jeho připravenost \code{oR}, stav soupeře \code{oSt} (\code{NONE}, \code{ONLINE}, \code{SHORT\_LOSS}, \code{LONG\_LOSS} nebo \code{DISCONNECTED}) a fáze \code{ph} (\code{WAITING}, \code{ACTIVE}, \code{PAUSED}). Hlavní lobby má pevný tvar \code{STATE;-1;GENERAL;0;;0;NONE;WAITING}. \\
+    \code{STATE;id;name;sR;opp;oR;oSt;ph} & Úplný snímek místnosti: \code{id} (\code{-1} pro lobby), \code{name} (\code{GENERAL} nebo \code{LobbyN}), vlastní připravenost \code{sR} (\code{0}/\code{1}), přezdívka soupeře \code{opp}, jeho připravenost \code{oR}, stav soupeře \code{oSt} (\code{NONE}, \code{ONLINE}, \code{SHORT\_LOSS} nebo \code{LONG\_LOSS}) a fáze \code{ph} (\code{WAITING}, \code{ACTIVE}, \code{PAUSED}). Hlavní lobby má pevný tvar \code{STATE;-1;GENERAL;0;;0;NONE;WAITING}. \\
     \code{START;<X|O>} & Zahájení nové partie: vyčištění hrací plochy a přidělení symbolu příjemci; následuje \code{TURN;X} a \code{TIMER;TURN;X;60000}. \\
     \code{UPDATE;<row>;<col>;<X|O>} & Oznámení přijatého tahu oběma hráčům (nebo přehrání obsazených buněk po řádcích během \code{RESTORE}). \\
     \code{TURN;<X|O>} & Určení hráče, který je aktuálně na tahu. \\
@@ -326,7 +328,7 @@ Všechny asynchronní herní a stavové události zasílá server pod opkódem \
     \code{RESULT;CANCEL;DISCONNECTED} & Zrušení partie, pokud při vypršení 60s okna není online ani jeden hráč. \\
     \code{1;OPP\_SHORT\_LOSS} & Soupeř ztratil spojení (aktivní hra přechází do \code{PAUSED}). \\
     \code{1;OPP\_LONG\_LOSS} & Soupeř v čekárně \code{WAITING} přešel do dlouhodobého výpadku ($\ge 60$\,s). \\
-    \code{1;OPP\_BACK} & Soupeř úspěšně obnovil spojení; následuje aktualizovaný \code{TIMER}. \\
+    \code{1;OPP\_BACK} & Soupeř obnovil spojení. Aktualizovaný \code{TIMER} následuje jen v rozehrané partii. \\
     \code{1;OPP\_DISCONNECTED} & Soupeř definitivně odešel nebo jeho relace vypršela. \\
     \bottomrule
   \end{tabularx}
@@ -347,15 +349,15 @@ Všechny asynchronní herní a stavové události zasílá server pod opkódem \
 \begin{figure}[H]
   \centering
   \includegraphics[width=\textwidth]{fig_session_fsm.png}
-  \caption{Stavový diagram retence uživatelské relace a obnova po krátkodobém a dlouhodobém výpadku.}
+  \caption{Uchování relace při výpadku. Zprávy o obnově desky a výsledku se týkají rozehrané partie. V čekárně se obnovuje pouze stav místnosti.}
   \label{fig:session-fsm}
 \end{figure}
 
-Při aktivní partii platí na serveru shoda \code{RECONNECT\_SECONDS == LONG\_LOSS\_SECONDS == 60}\,s a funkce \code{server\_timeouts()} vyhodnocuje vypršení partií před přechodem relace do \code{LONG\_LOSS}. Na 60.\,sekundě výpadku se proto aktivní partie ihned uzavře zprávou \code{RESULT;\allowbreak WIN;\allowbreak <symbol>;\allowbreak DISCONNECTED} a oba hráči se vrátí do lobby (odpojenému se výsledek uloží do \code{pending\_end} a doručí při případném ručním znovupřipojení do 120.\,sekundy). Událost \code{1;OPP\_LONG\_LOSS} se tak vysílá výhradně v čekárně \code{WAITING}. Typický sled zpráv celé partie včetně krátkodobého výpadku a atomické obnovy znázorňuje obrázek~\ref{fig:sequence}.
+Při výpadku v rozehrané partii vyhodnotí \code{server\_timeouts()} nejprve 60s lhůtu pro návrat. Je-li jeden hráč online, dostane \code{RESULT;\allowbreak WIN;\allowbreak <symbol>;\allowbreak DISCONNECTED}. Jsou-li oba offline, server uloží oběma \code{RESULT;\allowbreak CANCEL;\allowbreak DISCONNECTED}. Opustí-li soupeř během pauzy místnost příkazem \code{LEAVE}, odpojený hráč vyhrává kontumačně (\code{END;WIN;<symbol>}). Zmeškaný výsledek server posílá po \code{GUEST\_OK} nebo \code{LOGIN\_OK} před \code{STATE} pro \code{GENERAL}. Událost \code{1;OPP\_LONG\_LOSS} se uplatní pouze v čekárně. Obrázek~\ref{fig:sequence} ukazuje úspěšnou obnovu partie.
 
 \begin{figure}[H]
   \centering
-  \includegraphics[width=0.90\textwidth]{fig_sequence.png}
+  \includegraphics[width=\textwidth]{fig_sequence.png}
   \caption{Sekvenční diagram přihlášení dvou hostů, zahájení partie, tahu, krátkodobého výpadku, obnovy a ukončení hry.}
   \label{fig:sequence}
 \end{figure}
@@ -375,7 +377,7 @@ Přehled všech časových limitů uplatňovaných na serveru a na klientovi shr
     \code{FRAME\_SECONDS}         & 10\,s  & Server & Započatý neúplný rámec musí být dokončen do 10\,s (ochrana proti slowloris). \\
     \code{OUTPUT\_STALL\_SECONDS} & 30\,s  & Server & Pomalý příjemce musí alespoň částečně číst odesílací frontu, jinak odpojení. \\
     \code{IDLE\_SECONDS}          & 30\,s  & Server & Ticho po přihlášení uzavře transport a zahájí \code{SHORT\_LOSS}. \\
-    \code{TURN\_SECONDS}          & 60\,s  & Server & Limit na jeden tah (během \code{PAUSED} zmrazen); po vypršení \code{RESULT;CANCEL;INACTIVE}. \\
+    \code{TURN\_SECONDS}          & 60\,s  & Server & Čas na tah se při pauze zastaví. Po vypršení lhůty server zruší partii pro nečinnost. \\
     \code{RECONNECT\_SECONDS}     & 60\,s  & Server & Limit na návrat do aktivní partie; po vypršení výhra soupeře nebo zrušení. \\
     \code{LONG\_LOSS\_SECONDS}    & 60\,s  & Server & Přechod relace ze \code{SHORT\_LOSS} do \code{LONG\_LOSS}. \\
     \code{SESSION\_SECONDS}       & 120\,s & Server & Konečná expirace relace, uvolnění slotu a případné hostovské přezdívky. \\
@@ -454,56 +456,56 @@ Obě strany dodržují striktní oddělení odpovědností do nezávislých vrst
 \subsection{Implementace serveru (C11, GNU/Linux)}
 Server je implementován v přísném standardu \textbf{ISO C11} s definicí \code{\_POSIX\_C\_SOURCE=200809L} (přepínač \code{-std=c11} bez jazykových rozšíření GNU, s volbami \code{-Wall -Wextra -Wpedantic}; z Linux-specifických volání využívá pouze \code{prctl(\allowbreak PR\_SET\_PDEATHSIG)} v izolovaném loggeru). Výsledná binárka \code{TicTacToeServer} nemá žádné externí knihovní závislosti -- nástroj \code{ldd} vykazuje výhradně standardní knihovnu jazyka C (\code{libc.so.6}).
 
-Veškeré klíčové tabulky (\code{users}, \code{sessions}, \code{rooms}, \code{connections}) jsou jednorázově alokovány při startu v \code{server\_init()} podle parametrů konfigurace a uvolněny při řízeném ukončení v \code{server\_destroy()}. Obsazené záznamy se v paměti nikdy nepřesouvají, což zaručuje platnost ukazatelů uvnitř událostní smyčky a eliminuje fragmentaci haldy za dlouhého běhu:
+Při spuštění funkce \code{server\_init()} vyhradí podle konfigurace tabulky \code{users}, \code{sessions}, \code{rooms} a \code{connections}. Jejich velikost se za běhu nemění, takže odkazy na obsazené položky zůstávají platné. Jednotlivá spojení a jejich vyrovnávací paměti se přidělují dynamicky. Při ukončení funkce \code{server\_destroy()} uvolní prostředky serveru. Pro velikost tabulek platí
 \begin{itemize}
   \item maximální počet souběžných TCP spojení: $2 \cdot \text{max\_players} + 16$,
   \item maximální počet registrovaných legacy účtů: $\max(64,\; 4 \cdot \text{max\_players})$,
-  \item oddělený prostor pro hostovské identity: právě \code{max\_players} záznamů (registrace legacy účtů tak nikdy nemohou zablokovat vstup hostů).
+  \item prostor pro hosty navíc k účtům tvoří \code{max\_players} záznamů. Hosté i registrovaní hráči sdílejí celkový limit \code{max\_players} relací.
 \end{itemize}
 
-Dekompozici serveru do 9 modulů (celkem 15 zdrojových a hlavičkových souborů, 1\,909 řádků kódu) uvádí tabulka~\ref{tab:server-modules}.
+Tabulka~\ref{tab:server-modules} uvádí 9 modulů serveru. Celkem 15 souborů \code{.c} a \code{.h} obsahuje 2\,111 řádků včetně komentářů a prázdných řádků. Testy se do součtu nezapočítávají.
 
 \begin{table}[H]
   \centering
-  \caption{Dekompozice serveru do modulů (\code{server/src/}, celkem 1\,909 řádků C11).}
+  \caption{Dekompozice serveru do modulů (\code{server/src/}, celkem 2\,111 řádků C11).}
   \label{tab:server-modules}
   \begin{tabularx}{\textwidth}{@{}l r Y@{}}
     \toprule
     \textbf{Soubory modulu} & \textbf{Řádků} & \textbf{Odpovědnost modulu} \\
     \midrule
     \code{main.c}                  & 75  & Zpracování argumentů CLI (nejvýše 1 cesta ke konfiguraci), spuštění loggeru, vytvoření naslouchacího socketu (\code{SO\_REUSEADDR}, \code{SOMAXCONN}, \code{O\_NONBLOCK}) a řízené ukončení. \\
-    \code{config.c}, \code{config.h} & 140 & Načtení a validace \code{config.txt} (IPv4 přes \code{inet\_pton}, rozsah portu, počtu místností a hráčů, zákaz NUL bajtů a řádků $> 4095$\,B; u opakovaného klíče platí poslední výskyt). \\
-    \code{server.c}, \code{server.h} & 316 & Událostní smyčka \code{poll()}, obsluha \code{SIGINT}/\code{SIGTERM}, přijímání spojení (\code{accept()} s 1s pozastavením při vyčerpání FD), omezení čtení/zápisu na tick, doručování chyb a úklid odpojených spojení. \\
-    \code{connection.c}, \code{connection.h} & 236 & Neblokující TCP spojení, 64/256\,KiB buffery, nahrazování nevyžádaných \code{MENU} snímků, token bucket 12\,req/s, monotónní čas \code{CLOCK\_MONOTONIC}. \\
-    \code{protocol.c}, \code{protocol.h} & 163 & Bez-alokační parsování a validace hlavičky \code{HHTTT}, kódování rámců s koncovým \code{LF}, dělení polí \code{protocol\_split()}, kontrola ASCII a převod celých čísel \code{field\_int()}. \\
-    \code{commands.c}              & 258 & Vyhodnocení příkazů \code{00}--\code{07}, správa přihlášení/hostů, vstup a odchod z místností, připravenost \code{READY} a zpracování tahů \code{MOVE}. \\
-    \code{state.c}                 & 329 & Vlastnictví tabulek \code{Server}, životní cyklus relací a místností, \code{STATE}/\code{RESTORE}/\code{TIMER}, vyhodnocení všech časovačů a slučování \code{MENU} (4\,Hz). \\
-    \code{game.c}, \code{game.h}   & 103 & Čisté herní jádro: mřížka $10 \times 10$, pokládání tahů, detekce $\ge 5$ v řadě ve 4 směrech, remíza, přepínání tahu a pauza. \\
-    \code{logger.c}, \code{logger.h} & 289 & Izolovaný zapisovací podproces (\code{fork()} + \code{setsid()}), ignorování \code{SIGPIPE}, neblokující roura, sanitizace řídicích znaků, bezpečná rotace \code{server.log} při 2\,MiB. \\
+    \code{config.c}, \code{config.h} & 147 & Načtení a validace \code{config.txt} (IPv4 přes \code{inet\_pton}, rozsah portu, počtu místností a hráčů, zákaz NUL bajtů a řádků $> 4095$\,B; u opakovaného klíče platí poslední výskyt). \\
+    \code{server.c}, \code{server.h} & 359 & Smyčka \code{poll()}, sestavení seznamu spojení v \code{prepare\_poll()}, kontrola lhůt v \code{client\_timed\_out()}, příjem spojení, obsluha signálů a úklid. \\
+    \code{connection.c}, \code{connection.h} & 255 & Neblokující TCP spojení, 64/256\,KiB buffery, nahrazování nevyžádaných \code{MENU} snímků, token bucket 12\,req/s, monotónní čas \code{CLOCK\_MONOTONIC}. \\
+    \code{protocol.c}, \code{protocol.h} & 174 & Bez-alokační parsování a validace hlavičky \code{HHTTT}, kódování rámců s koncovým \code{LF}, dělení polí \code{protocol\_split()}, kontrola ASCII a převod celých čísel \code{field\_int()}. \\
+    \code{commands.c}              & 278 & Vyhodnocení příkazů \code{00}--\code{07}, správa přihlášení/hostů, vstup a odchod z místností, připravenost \code{READY} a zpracování tahů \code{MOVE}. \\
+    \code{state.c}                 & 375 & Relace, místnosti a herní časovače. Funkce \code{room\_begin\_turn()} zahajuje každý nový tah. Obnova používá zbývající čas. Nevyžádané zprávy \code{MENU} se odesílají nejvýše čtyřikrát za sekundu. \\
+    \code{game.c}, \code{game.h}   & 114 & Čisté herní jádro: mřížka $10 \times 10$, pokládání tahů, detekce $\ge 5$ v řadě ve 4 směrech, remíza, přepínání tahu a pauza. \\
+    \code{logger.c}, \code{logger.h} & 334 & Samostatný zapisovací proces, neblokující roura, ošetření řídicích znaků, zápis záznamů a rotace souboru \code{server.log} při limitu 2\,MiB. \\
     \bottomrule
   \end{tabularx}
 \end{table}
 
 \subsection{Implementace klienta (Python 3.10+, Windows / GNU/Linux)}
-Klient je strukturován jako balíček \code{client} s čistým oddělením síťové vrstvy, stavového modelu a grafického rozhraní. Síťová komunikace a rámcování používají výhradně standardní knihovnu Pythonu (\code{socket}, \code{select}, \code{threading}, \code{queue}, \code{secrets}, \code{json}, \code{logging}). Jedinými externími knihovnami jsou připnuté GUI/grafické závislosti \code{customtkinter==6.0.0} a \code{Pillow==12.3.0}. Dekompozici do 10 modulů (3\,594 řádků) podává tabulka~\ref{tab:client-modules}.
+Balíček \code{client} odděluje síťovou komunikaci, stavový model a grafické rozhraní. Přenos dat i zpracování rámců využívají standardní knihovnu Pythonu. Grafické rozhraní závisí na balíčcích \code{customtkinter==6.0.0} a \code{Pillow==12.3.0}. Tabulka~\ref{tab:client-modules} zahrnuje 10 modulů a 3\,943 řádků včetně komentářů a prázdných řádků, bez testů.
 
 \begin{table}[H]
   \centering
-  \caption{Dekompozice klienta do modulů (\code{client/*.py}, celkem 3\,594 řádků Pythonu).}
+  \caption{Dekompozice klienta do modulů (\code{client/*.py}, celkem 3\,943 řádků Pythonu).}
   \label{tab:client-modules}
   \begin{tabularx}{\textwidth}{@{}l r Y@{}}
     \toprule
     \textbf{Modul} & \textbf{Řádků} & \textbf{Odpovědnost modulu} \\
     \midrule
-    \code{protocol.py}    & 296 & Ruční \code{FrameDecoder} (podpora libovolné TCP fragmentace, povinný koncový \code{LF}, limit 64\,KiB), \code{encode\_frame()}, validace vstupů, parsování všech událostí a \code{MENU}. \\
-    \code{network.py}     & 402 & Třída \code{NetworkClient}: jedno pracovní vlákno s \code{select()} a probouzením přes \code{socketpair()}, keepalive \code{PING} (5\,s), auto-reconnect (60\,s), omezené fronty událostí (256) a příkazů (64). \\
-    \code{model.py}       & 262 & Třída \code{GameState}: klientský stavový automat, striktní validace přechodů \code{START}/\code{UPDATE}/\code{TURN}/\code{RESTORE}, lokální kontrola tahů a časovačů. \\
-    \code{session.py}     & 63  & Perzistence hostovské identity (\code{\textasciitilde/.tictactoe/session.json}), generování 256bitového OS klíče a atomický zápis před prvním síťovým požadavkem. \\
-    \code{event\_log.py}  & 89  & Rotující žurnál \code{\textasciitilde/.tictactoe/client.log} (1\,MiB + 2 zálohy) s bezpečným fallbackem na konzoli bez záznamu hesel, klíčů a \code{PING}. \\
-    \code{app.py}         & 1\,242 & Hlavní okno aplikace (\code{TicTacToeApp}): obrazovky Menu, Přihlášení hosta, Seznam místností, Hra a Výsledek, indikace výpadků serveru i soupeře, ovládání offline režimu. \\
-    \code{paper\_ui.py}   & 456 & Vlastní vykreslovací komponenty sešitového rozhraní (\code{PaperAssets}, \code{PaperPanel}, \code{PaperEntry}, \code{PaperButton}, \code{PaperChoices}) s cachováním textury a roztržených okrajů. \\
-    \code{paper\_board.py}& 477 & Interaktivní deska $10 \times 10$ s ručně kreslenými symboly \code{X}/\code{O}, animací tahů, zvýrazněním výherní řady a poolovou keší 11 variant tahů. \\
-    \code{preview.py}     & 306 & Lokální demonstrační režim (bez serveru) pro kontrolu všech obrazovek a simulovaných stavů hry. \\
+    \code{protocol.py}    & 308 & Ruční \code{FrameDecoder} (podpora libovolné TCP fragmentace, povinný koncový \code{LF}, limit 64\,KiB), \code{encode\_frame()}, validace vstupů, parsování všech událostí a \code{MENU}. \\
+    \code{network.py}     & 447 & Třída \code{NetworkClient}: jedno pracovní vlákno s \code{select()} a probouzením přes \code{socketpair()}, keepalive \code{PING} (5\,s), auto-reconnect (60\,s), omezené fronty událostí (256) a příkazů (64). \\
+    \code{model.py}       & 303 & Třída \code{GameState}: klientský stavový automat, striktní validace přechodů \code{START}/\code{UPDATE}/\code{TURN}/\code{RESTORE}, lokální kontrola tahů a časovačů. \\
+    \code{session.py}     & 129 & Třída \code{GuestSession} uchovává až osm klíčů podle adresy serveru, portu a přezdívky. Změny zapisuje atomicky do \code{\textasciitilde/.tictactoe/session.json}. \\
+    \code{event\_log.py}  & 98  & Rotující žurnál \code{\textasciitilde/.tictactoe/client.log} (1\,MiB + 2 zálohy) s bezpečným fallbackem na konzoli bez záznamu hesel, klíčů a \code{PING}. \\
+    \code{app.py}         & 1\,328 & Hlavní okno aplikace (\code{TicTacToeApp}): obrazovky Menu, Přihlášení hosta, Seznam místností, Hra a Výsledek, indikace výpadků serveru i soupeře, ovládání offline režimu. \\
+    \code{paper\_ui.py}   & 491 & Vlastní vykreslovací komponenty sešitového rozhraní (\code{PaperAssets}, \code{PaperPanel}, \code{PaperEntry}, \code{PaperButton}, \code{PaperChoices}) s cachováním textury a roztržených okrajů. \\
+    \code{paper\_board.py}& 507 & Interaktivní deska $10 \times 10$ s ručně kreslenými symboly \code{X}/\code{O}, animací tahů, zvýrazněním výherní řady a poolovou keší 11 variant tahů. \\
+    \code{preview.py}     & 331 & Lokální demonstrační režim (bez serveru) pro kontrolu všech obrazovek a simulovaných stavů hry. \\
     \code{\_\_init\_\_.py}& 1   & Definice Python balíčku \code{client}. \\
     \bottomrule
   \end{tabularx}
@@ -511,22 +513,26 @@ Klient je strukturován jako balíček \code{client} s čistým oddělením sí�
 
 \textbf{Optimalizace odezvy a systémových prostředků klienta:}
 \begin{itemize}
-  \item \textbf{Nulová zátěž v klidu:} při odpojení od serveru se síťový časovač GUI zcela zastavuje (\code{\_needs\_network\_poll()}); v minimalizovaném okně klesá frekvence kontroly fronty ze 60\,ms na 250\,ms a přeskočí se překreslování hodin mimo aktivní odpočet.
-  \item \textbf{Nízká latence příkazů:} \code{NetworkClient} používá interní dvojici \code{socket.socketpair()} k okamžitému probuzení \code{select()} při vložení příkazu nebo ukončení (latence odeslání $< 1$\,ms při intervalu probouzení v klidu až 2\,s).
+  \item \textbf{Kontrola fronty.} Když klient nemá aktivní síťové úlohy ani časovač, zastaví pravidelnou kontrolu fronty. Při minimalizaci okna se interval kontroly prodlouží ze 60\,ms na 250\,ms.
+  \item \textbf{Odesílání příkazů.} Dvojice socketů vytvořená pomocí \code{socket.socketpair()} probudí \code{select()} po vložení příkazu do fronty nebo při ukončení klienta. Pokud dvojici nelze vytvořit, vlákno kontroluje frontu nejpozději při dalším probuzení s limitem 200\,ms.
   \item \textbf{Paměťová úspora grafiky:} podkladová textura byla nahrazena bezešvou dlaždicí $512 \times 512$ (193\,KB na disku, 0,75\,MB v RAM), okraje se rasterizují v 1kanálové masce \code{L}, rozostření stínů velkých listů běží v polovičním rozlišení, LRU cache ploch má strop 6\,Mpx a \code{paper\_board.py} sdílí 11 předgenerovaných variant symbolů (nejvýše 88 \code{PhotoImage} objektů pro položené tahy -- $11 \times 2 \times 4$ póz -- i při 100 zaplněných polích).
 \end{itemize}
 
 \subsection{Metoda paralelizace a synchronizace}
 \textbf{Server -- jednovláknová neblokující smyčka \code{poll()} + izolovaný proces loggeru:}
-Veškerá síťová obsluha a herní stav běží v jediném vlákně nad systémovým voláním \code{poll()} s neblokujícími sockety (\code{O\_NONBLOCK}). Tím je vyloučeno riziko souběhů (data races) a uváznutí (deadlock) i při paralelní obsluze 32 nezávislých herních místností. V jedné iteraci smyčky se nejprve aplikují chyby spojení, poté se zpracují vstupní a výstupní rozpočty na spojení (zabraňující vyhladovění ostatních klientů jedním zahlceným spojením), dále časovače a sloučená rozeslání \code{MENU}. Volání \code{poll()} používá časový limit 0\,ms při existenci již načtených rozpracovaných rámců v bufferech a jinak 250\,ms. Zápis logu na disk a do terminálu je vyčleněn do samostatného procesu po \code{fork()} přes neblokující rouru, takže ani zablokovaný souborový systém či pomalý terminál nikdy nezastaví herní smyčku.
+Síťovou komunikaci i herní stav obsluhuje jedno vlákno. Před voláním \code{poll()} funkce \code{prepare\_poll()} zpracuje již přijaté úplné rámce do stanoveného limitu a sestaví seznam deskriptorů. Zbývají-li další rámce ke zpracování, čekací doba je 0\,ms, jinak nejvýše 250\,ms. Samotná neúplná zpráva tedy nevyvolá opakované dotazování bez čekání.
+
+Po návratu z \code{poll()} server nejprve označí všechna spojení s chybou \code{POLLERR} nebo \code{POLLNVAL}. Teprve poté čte a zapisuje data, takže o přijetí tahu nerozhoduje pořadí socketů v seznamu. Následuje příjem nových spojení, kontrola lhůt, zpracování zbývajících rámců a úklid. Na konci iterace \code{server\_tick()} kontroluje partie, spouští připravené hry a rozesílá změny seznamu místností.
 
 \textbf{Klient -- oddělené síťové vlákno a asynchronní fronty:}
-Tk/CustomTkinter vyžaduje veškeré operace s widgety výhradně v hlavním vlákně. Síťová komunikace (připojování \code{create\_\allowbreak connection()}, neblokující \code{select()}, dekódování, keepalive a 60s automatická obnova) proto běží v jednom dedikovaném pracovním vlákně třídy \code{NetworkClient}. Obě vlákna komunikují pouze přes vláknově bezpečné omezené fronty \code{queue.Queue} (maximálně 256 příchozích událostí a 64 odchozích příkazů) a \code{threading.Event} pro ukončení. Uživatelské rozhraní tedy nikdy nezamrzá ani při nedostupném serveru či ztrátě paketů.
+Hlavní vlákno obsluhuje widgety Tk. Síťové vlákno třídy \code{NetworkClient} navazuje spojení, čeká na události v \code{select()}, dekóduje rámce a řídí obnovu spojení. Obě vlákna si předávají data přes \code{queue.Queue} s kapacitou 256 událostí a 64 příkazů. Zámek chrání sdílený stav spojení a \code{threading.Event} signalizuje požadavek na ukončení.
 
 \subsection{Záznam událostí (logování)}
 Obě aplikace vytvářejí strukturovaný a velikostně omezený záznam událostí:
 \begin{itemize}
-  \item \textbf{Server (\code{server.log} + \code{stdout}/\code{stderr}):} zapisovací podproces vytvořený před otevřením naslouchacího socketu opouští skupinu procesů terminálu (\code{setsid()}), takže \code{Ctrl-C} ukončí nejprve hlavní smyčku a závěrečné záznamy při vypínání jsou před ukončením podprocesu bezpečně uloženy. Každá zpráva prochází neblokující rourou v atomickém zápisu $\le \text{PIPE\_BUF}$ se sanitizací řídicích znaků; při zaplnění roury se nové záznamy zahazují bez blokování serveru. Regulární soubor \code{server.log} se automaticky rotuje na \code{server.log.1} při dosažení \textbf{2\,MiB} (pokud přejmenování selže, stávající soubor se nikdy nezkrátí a zápis bezpečně pokračuje bez ztráty záznamů). Log obsahuje startovací řádek (\code{Server started on ip:port, rooms=N, max\_players=N}), registrace, přihlášení, vstupy/odchody z místností, připravenost, začátky a výsledky her, krátké/dlouhé výpadky, obnovení, expirace, odmítnuté příkazy (bez hesel a surových dat) a závěrečný řádek \code{Server stopped}.
+  \item \textbf{Server (\code{server.log}, \code{stdout}, \code{stderr}).} Před otevřením naslouchacího socketu server spustí samostatný zapisovací proces. Každý záznam po odstranění řídicích znaků odešle jediným zápisem do neblokující roury (nejvýše \code{PIPE\_BUF} bajtů). Je-li roura plná, nový záznam zahodí. Pomalý disk ani terminál tak nezdržují hru.
+
+  Před zápisem řádku, který by překročil limit 2\,MiB, proces přejmenuje soubor \code{server.log} na \code{server.log.1} a otevře nový. Při chybě přejmenování pokračuje v zápisu do původního souboru. Další pokus provede při zápisu po sekundové prodlevě. Log zachycuje spuštění a ukončení serveru, registrace, přihlášení, změny v místnostech, průběh partií, výpadky, návraty a odmítnuté příkazy. Hesla ani obsah přijatých rámců neukládá.
   \item \textbf{Klient (\code{\textasciitilde/.tictactoe/client.log}):} využívá standardní \code{RotatingFileHandler} s limitem \textbf{1\,MiB} a 2 zálohami (\code{client.log.1}, \code{client.log.2}). Při chybě zápisu na disk se automaticky přepne na konzolový výstup bez pádu GUI. Zaznamenává pokusy o připojení, změny stavu spojení a obnovy, přechody místnosti a hry i chyby validace; hesla, 256bitové klíče hosta, surové rámce ani šum \code{PING}/\code{PONG} se nikdy nelogují.
 \end{itemize}
 
@@ -538,9 +544,9 @@ Obě aplikace vytvářejí strukturovaný a velikostně omezený záznam událos
 
 \subsection{Prostředí serveru}
 \begin{itemize}
-  \item \textbf{Operační systém:} GNU/Linux (ověřeno na Ubuntu/Debian x86\_64; kompatibilní s distribucemi od Ubuntu 20.04 / Debian 11 výše).
+  \item \textbf{Operační systém:} GNU/Linux (ověřeno na Ubuntu x86\_64; minimálním verzím nástrojů níže odpovídají Ubuntu 20.04, Debian 11 a novější).
   \item \textbf{Překladač:} GCC (ověřeno na GCC 15.2.0, postačuje GCC $\ge 9$) nebo Clang s podporou normy ISO C11 a POSIX.1-2008.
-  \item \textbf{Nástroje pro sestavení:} \textbf{CMake} $\ge 3.16$ a \textbf{GNU Make} (standardní nástroj automatického překladu).
+  \item \textbf{Nástroje pro sestavení.} Server vyžaduje GNU Make a CMake 3.16 nebo novější. Kořenové cíle \code{make test} a \code{make test-all} v Linuxu používají \code{ctest --test-dir}, který vyžaduje CMake 3.20 nebo novější. S verzemi 3.16--3.19 spouštějte \code{ctest} z adresáře sestavení podle oddílu~\ref{sec:tests}.
   \item \textbf{Běhové knihovny:} pouze systémová knihovna \code{libc} (žádné externí síťové ani aplikační balíčky).
   \item \textbf{Volitelně pro spuštění testů:} Python 3.8+ (pouze standardní knihovna pro \code{ctest}).
 \end{itemize}
@@ -586,11 +592,11 @@ Při jakékoli chybě konfigurace (neexistující soubor, chybějící povinný 
 \clearpage
 \section{Postup překladu, spuštění a testování}
 
-Pro rychlý a jednotný překlad obou částí projektu slouží kořenový \code{Makefile} (GNU Make nad \code{CMake} a \code{client/Makefile}):
+Následující příkazy se spouštějí v kořenovém adresáři projektu. V GNU/Linux sestaví \code{make} server i klienta. V MS Windows se sestavuje a testuje pouze klient. Testy grafického rozhraní se spouštějí samostatně.
 
 \begin{lstlisting}[caption={Jednotné cíle kořenového souboru \code{Makefile}.}]
 make                                 # překlad serveru (Linux) a klienta
-make run-server                      # spuštění serveru s server/config.txt
+make run-server                      # server s konfigurací server/config.txt
 make run-server CONFIG=/tmp/alt.conf # spuštění s vlastní konfigurací
 make run-client                      # spuštění grafického klienta
 make test                            # rychlé testy serveru, klienta a integrace
@@ -607,11 +613,10 @@ cmake -S server -B server/build -DCMAKE_BUILD_TYPE=Release
 cmake --build server/build --parallel
 
 # Spuštění s výchozím souborem config.txt (z adresáře server/)
-cd server
-./build/TicTacToeServer
+(cd server && ./build/TicTacToeServer)
 
 # Spuštění s alternativním konfiguračním souborem
-./build/TicTacToeServer /tmp/custom_config.txt
+(cd server && ./build/TicTacToeServer /tmp/custom_config.txt)
 
 # Při zadání více než jednoho argumentu server vypíše nápovědu a skončí:
 # Usage: ./build/TicTacToeServer [config-file]
@@ -627,7 +632,7 @@ make -C client
 # Spuštění grafického klienta
 make -C client run
 
-# Spuštění jednotkových testů klienta (48 testů)
+# Spuštění 51 jednotkových testů klienta
 make -C client test
 
 # Úklid vygenerovaného prostředí a __pycache__
@@ -641,15 +646,16 @@ Při předvádění v laboratoři UC-326 (server na PC s GNU/Linux, jeden klient
 \begin{itemize}
   \item \textbf{Práce mimo kvótu AFS:} na linuxovém počítači rozbalte distribuční archiv do lokálního adresáře \code{/tmp/ups} (mimo domovský adresář AFS) a v podadresáři \code{TicTacToe} sestavte server i klientské \code{.venv} jediným příkazem \code{make}. Hotová dokumentace \code{Dokumentace.pdf} je přiložena v kořeni obou archivů.
   \item \textbf{Konfigurace síťového rozhraní:} v \code{config.txt} ponechte \code{ip=0.0.0.0} (nebo konkrétní IPv4 adresu laboratorního PC) a ověřte zvolený TCP port (např. \code{5000} nebo \code{10000}).
-  \item \textbf{Ověření odolnosti a výpadků:} pro simulaci síťového výpadku mezi stanicemi lze na linuxovém stroji použít pravidla \code{iptables} ve variantě \code{DROP} (tiché zahazování paketů -- vyvolá 15s klientský a 30s serverový timeout) i \code{REJECT} (okamžité odmítnutí) a pro testování nevalidních dat přesměrování \code{cat /dev/urandom | nc <ip> <port>}.
+  \item \textbf{Ověření odolnosti a výpadků:} pro simulaci síťového výpadku mezi stanicemi lze na linuxovém stroji použít pravidla \code{iptables} ve variantě \code{DROP} (tiché zahazování paketů) i \code{REJECT} (odmítnutí s ICMP zprávou). Již navázané spojení v obou případech vyprší: klient výpadek zjistí po 15\,s, server po 30\,s. Liší se nové pokusy o připojení, které \code{REJECT} odmítá ihned. Pro testování nevalidních dat lze použít příkaz \code{cat /dev/urandom | nc <ip> <port>}.
 \end{itemize}
 
 \subsection{Automatizované testy}
-Projekt obsahuje rozsáhlou sadu automatických testů pokrývajících protokol, hraniční stavy, selhání alokace a systémových volání, výpadky spojení i grafické rozhraní:
-\begin{lstlisting}[caption={Spuštění kompletních testovacích sad serveru a klienta.}]
-# Server: rychlá sada (15 testů, cca 5 s) a úplná sada (17 testů vč. 120s expirace)
-ctest --test-dir server/build --output-on-failure -LE slow
-ctest --test-dir server/build --output-on-failure
+\label{sec:tests}
+Síťové testy vyžadují, aby CMake při konfiguraci našel Python 3. Následující příkazy fungují i s CMake 3.16--3.19.
+\begin{lstlisting}[caption={Testy serveru a klienta z kořenového adresáře projektu v GNU/Linux.}]
+# Rychlá sada (15) nebo úplná sada (17) včetně expirace relace po 120 s
+(cd server/build && ctest --output-on-failure -LE slow)
+(cd server/build && ctest --output-on-failure)
 
 # Volitelná kontrola fragmentace TCP přes externí LD_PRELOAD knihovnu InTCPtor
 python3 server/tests/intcptor_smoke.py server/build/TicTacToeServer \
@@ -657,9 +663,15 @@ python3 server/tests/intcptor_smoke.py server/build/TicTacToeServer \
 python3 server/tests/intcptor_matrix.py server/build/TicTacToeServer \
         /cesta/libintcptor-overrides.so
 
-# Klient: jednotkové testy (48) a end-to-end integrace proti reálnému serveru
+# Klient: 51 jednotkových testů a integrace se skutečným serverem
 make -C client test
 python3 client/tests/integration.py server/build/TicTacToeServer
+\end{lstlisting}
+Devět sad testů Tk spouštějte v grafickém prostředí po sestavení klienta.
+\begin{lstlisting}[caption={Samostatné regresní testy rozhraní Tk.}]
+for test in client/tests/gui_regression.py client/tests/*_checks.py; do
+    client/.venv/bin/python "$test"
+done
 \end{lstlisting}
 
 % ============================================================================
@@ -668,41 +680,44 @@ python3 client/tests/integration.py server/build/TicTacToeServer
 \clearpage
 \section{Závěr a zhodnocení dosažených výsledků}
 
-\subsection{Souhrn ověřených výsledků a naměřených metrik}
-Před odevzdáním bylo řešení důkladně prověřeno statickou analýzou, paměťovými sanitizéry, automatizovanými testy a měřením spotřeby systémových prostředků při živém běhu na GNU/Linux (WSL2 Ubuntu, GCC 15.2.0, CMake 4.2.3) a MS Windows (Python 3.13, CustomTkinter 6.0.0, Pillow 12.3.0). Naměřené výsledky shrnuje tabulka~\ref{tab:verification}.
+\subsection{Výsledky ověření}
+Tabulka~\ref{tab:verification} shrnuje výsledky z 19.\,12.\,2026. Testy serveru a integrace proběhly v Ubuntu pod WSL2 (GCC 15.2.0, CMake 4.2.3). Jednotkové testy klienta běžely v MS Windows s Pythonem 3.14. Pro testy Tk v Linuxu sloužila virtuální obrazovka Xvfb s Openboxem ($2560 \times 1600$), CustomTkinter 6.0.0 a Pillow 12.3.0.
 
 \begin{table}[H]
   \centering
-  \caption{Přehled výsledků verifikace a naměřené spotřeby systémových prostředků.}
+  \caption{Ověření sestavení, síťové komunikace a herní logiky.}
   \label{tab:verification}
   \begin{tabularx}{\textwidth}{@{}l l Y@{}}
     \toprule
-    \textbf{Oblast kontroly} & \textbf{Výsledek} & \textbf{Naměřené hodnoty a podrobnosti} \\
+    \textbf{Oblast kontroly} & \textbf{Výsledek} & \textbf{Rozsah ověření} \\
     \midrule
     Statická analýza serveru & \textbf{0 varování} & Překlad GCC s \code{-O2 -Wall -Wextra -Wpedantic -Wshadow -Wconversion -Wformat=2 -fanalyzer -Werror}. \\
-    Sanitizéry serveru & \textbf{17 / 17 PASS} & Všech 17 CTest sad (včetně reálných 60s/120s časovačů, celkem 124,8\,s) pod \code{ASan + LSan + UBSan} (\code{halt\_on\_error=1}), 0 úniků paměti. \\
-    Testy odolnosti (live) & \textbf{PASS} & 2\,s nečinnosti = 0\,B provozu; 512\,KiB z \code{/dev/urandom} okamžitě odpojeno; 3.\,chybný příkaz uzavře spojení po doručení odpovědi; \code{SIGTERM} korektně zapíše \code{Server stopped}. \\
-    Zdroje serveru v klidu & \textbf{$\approx$ 2,5\,MB RSS} & Hlavní proces $\approx 2{,}0$\,MB RSS, podproces loggeru $\approx 0{,}5$\,MB RSS, vytížení CPU $0{,}0\,\%$, počet otevřených deskriptorů po sérii testů konstantní ($5 \to 5$). \\
-    Jednotkové a GUI testy klienta & \textbf{48 / 48, 70 / 70} & Všech 48 unit testů protokolu/modelu/sítě, všech 70 desktopových Tk regresních kontrol v 9 sadách a end-to-end \code{integration.py} prošlo bez chyby. \\
-    Zdroje klienta po optimalizaci & \textbf{$\approx$ 109\,MB RSS} & Špičková paměť klesla ze 163,6\,MB na 109,0\,MB, vykreslování panelu místností zrychleno $3{,}7\times$--$4{,}1\times$, vytížení CPU v offline a minimalizovaném stavu $0\,\%$. \\
+    Testy serveru & \textbf{17 / 17} & CTest pod ASan, LSan a UBSan (0 úniků paměti), včetně zátěžových testů, rotace logu a reálných lhůt 60 a 120\,s. \\
+    Fragmentace a zátěž & \textbf{7 / 7, 90\,s soak} & Všech 7 profilů InTCPtor + smoke; izolované síťové jmenné prostory (18s výpadek); 90s soak (584 partií, 200 obnov, FD $5 \to 5$, RSS 2,0\,MB). \\
+    Jednotkové testy klienta & \textbf{51 / 51} & Formát zpráv, herní stav, časovače, síťová komunikace, ukládání klíčů a logování (ověřeno v MS Windows i GNU/Linux). \\
+    Integrace a rozhraní Tk & \textbf{70 / 70 + smoke} & Všech 9 regresních sad Tk, \code{integration.py} i živý \code{gui\_smoke.py} proti C11 serveru pod Xvfb + Openbox bez chyb. \\
+    Fyzická LAN (2 PC) & \textbf{PASS (186 partií)} & MS Windows $\leftrightarrow$ Ubuntu 25.04 (GCC 14.2, Python 3.13): čisté sestavení přes \code{make} na obou PC, 5 scénářů vč. studeného restartu, 100polní remízy a \code{NAME\_IN\_USE}; 60s LAN zátěž (12 hráčů, 186 partií, 186 obnov, útoky, medián \code{PING} 1,8\,ms, FD $5 \to 5$, RSS $\approx 1{,}9$\,MB, CPU 0,7\,\%). \\
     \bottomrule
   \end{tabularx}
 \end{table}
 
+\textbf{Spotřeba prostředků.} Na fyzickém Linux PC zabírá server přibližně 1,9\,MB rezidentní paměti (s podprocesem loggeru cca 2,5\,MB) při nulovém vytížení CPU v klidu a 0,7\,\% při 60s LAN zátěži; počet otevřených deskriptorů se vrací na výchozí hodnotu ($5 \to 5$). Po optimalizaci grafických prostředků klienta klesla špičková spotřeba paměti ze 163,6 na 109,0\,MB a při nečinnosti či minimalizaci klesá vytížení CPU k 0\,\%.
+
 \subsection{Zhodnocení splnění zadání a známá omezení}
-Implementované řešení splňuje všechny povinné požadavky zadání předmětu KIV/UPS:
+Řešení umožňuje dvěma hráčům odehrát partii po síti, vrátit se do lobby a zahájit další hru bez restartu. Při ověřování se potvrdily tyto vlastnosti.
 \begin{itemize}
   \item Server v C11 i klient v Pythonu používají vlastní nešifrovaný textový protokol nad TCP bez jakýchkoli externích síťových nebo serializačních knihoven.
   \item Obě aplikace jsou překládány standardními nástroji (\code{CMake} + \code{GNU Make}), vhodně dekomponovány do modulů, dokumentovány komentáři a vytvářejí vlastní rotující logy.
-  \item Server paralelně obsluhuje konfigurovatelný počet herních místností a hráčů, naslouchá na konfigurovatelné IP adrese a portu, a společně s klientem spolehlivě zvládá nevalidní data, krátkodobé výpadky (automatická obnova), dlouhodobé výpadky (vyrozumění hráče, ruční znovupřipojení, ukončení partie a návrat do lobby) i libovolný počet po sobě jdoucích partií bez restartu.
+  \item Server obsluhuje více místností v jedné smyčce. Počet místností, limit hráčů, IP adresu a port určuje konfigurace. Při krátkém výpadku klient automaticky obnovuje spojení a po vypršení své lhůty nabízí ruční připojení.
 \end{itemize}
 
-\textbf{Známá omezení a architektonická rozhodnutí:}
+\newpage
+\textbf{Známá omezení a architektonická rozhodnutí}
 \begin{itemize}
-  \item \textbf{Absence šifrování:} v souladu se zadáním předmětu jsou data přenášena v čitelné textové podobě (hesla ani citlivé údaje proto nesmějí být reálná; výchozí režim hosta uživatelské heslo vůbec nevyžaduje).
+  \item \textbf{Přenos bez šifrování.} Data včetně klíče hosta se přenášejí v čitelné podobě. Při zkoušení přihlášení registrovaného hráče používejte pouze testovací hesla.
   \item \textbf{In-memory stav serveru:} seznam registrovaných účtů, aktivních relací a rozehraných partií je držen výhradně v operační paměti; po restartu serveru začínají všichni klienti s čistým stavem.
   \item \textbf{Pevná geometrie hrací plochy:} velikost mřížky $10 \times 10$ a cílová délka 5 v řadě jsou konstantou sdíleného protokolu a vyžadují kompatibilní verzi klienta a serveru.
-  \item \textbf{Jednotná 60s hranice pro aktivní partie:} při aktivní partii odpovídá okno obnovy 60\,s hranici dlouhodobého výpadku; po 60\,s se partie ihned uzavírá a samostatná notifikace \code{OPP\_LONG\_LOSS} se uplatňuje v čekárně \code{WAITING}.
+  \item \textbf{Ukončení po výpadku.} Po 60\,s od zjištění výpadku server ukončí rozehranou partii. Při odpojení obou hráčů zůstane bez vítěze. V čekárně zůstává rezervace místa v platnosti až do vypršení relace po 120\,s.
 \end{itemize}
 
 \end{document}

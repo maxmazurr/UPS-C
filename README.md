@@ -139,10 +139,10 @@ Once connected, Play returns to the room list or the current server game.
 `client/run-preview.bat` and `python client/preview.py` open this online client too;
 `python client/preview.py --demo` is the explicit local drawing sandbox.
 Network I/O runs outside the Tk thread, using native sockets and manual framing.
-The client automatically saves one random session key and the last server/name in
+The client keeps up to eight guest keys, one per server address, port and player name, in
 `~/.tictactoe/session.json` (`%USERPROFILE%\.tictactoe\session.json` on Windows).
-This restores a retained game even after restarting the client. The key is never
-shown in the UI or logs; keep this file private. Names use 1–32 printable ASCII
+After restarting the client, reuse the same address, port and name to resume a retained game.
+`NAME_IN_USE` removes only the matching entry. Keep this file private. Names use 1–32 printable ASCII
 characters without `;[],` or edge spaces. A name is reserved until its session
 expires (120 seconds after detected disconnection). Server restart clears games;
 the same guest entry then opens a fresh session. Build/restart the updated C server

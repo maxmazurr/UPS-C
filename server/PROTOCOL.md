@@ -38,13 +38,14 @@ frames and consume multiple complete frames from the same buffer.
 No registration or user password is required. Name is 1–32 printable ASCII bytes,
 subject to the field restrictions below. The client generates a random 256-bit key
 with the OS random source, encodes it as 64 lowercase hex digits and saves it
-**before the first request**. Every retry sends the same name/key. This makes a
-lost initial acknowledgement recoverable without a second registration step.
+**before the first request**. It keeps up to eight recent keys indexed by server
+address, port and name. Retries reuse the same name/key even if the first reply was lost.
 
-A free name creates a guest and session atomically. The response is `1;GUEST_OK`,
-then STATE, followed by RESTORE/UPDATE/TURN when a retained game exists (the same
-ordering as login). An occupied name with a different key returns `NAME_IN_USE`;
-the matching key on a different online connection returns `SESSION_IN_USE`.
+A free name creates a guest and session atomically. After `1;GUEST_OK` the server
+sends any retained result before STATE. For an ongoing match, STATE is followed
+by RESTORE, one UPDATE per occupied cell, TURN and TIMER. LOGIN follows the same order.
+An occupied name with a different key returns `NAME_IN_USE`. The matching key
+on a different online connection returns `SESSION_IN_USE`.
 Repeating the request on the same authenticated connection only acknowledges it.
 Identity switching is forbidden. Recovery works at full session capacity.
 Keys are neither echoed nor logged. Guest identity storage is bounded by session
@@ -130,10 +131,11 @@ three-error limit. Checks are ordered; the first failed check determines the cod
   the countdown and reason. Use matching current server/client for the full UI.
 - `1;OPP_SHORT_LOSS`, `1;OPP_LONG_LOSS`, `1;OPP_BACK`, `1;OPP_DISCONNECTED`:
   opponent availability notifications. Short loss pauses an active game;
-  moves remain forbidden until both players reconnect.
+  moves remain forbidden until both players reconnect. The server sends an updated
+  TIMER after `1;OPP_BACK` only during a match. A waiting room has no game timer.
 - `STATE;roomId;roomName;selfReady;opponentLogin;opponentReady;opponentStatus;phase`:
   room snapshot after LOGIN_OK/JOIN_OK and when readiness changes. Ready fields are `0`/`1`, opponent status is
-  `NONE`, `ONLINE`, `SHORT_LOSS`, `LONG_LOSS` or `DISCONNECTED`; phase is
+  `NONE`, `ONLINE`, `SHORT_LOSS` or `LONG_LOSS`; phase is
   `WAITING`, `ACTIVE` or `PAUSED`.
 - A general-lobby snapshot is `STATE;-1;GENERAL;0;;0;NONE;WAITING`. It is also
   sent to both players when a match ends (win, draw, leave, timeout), and to a
@@ -235,14 +237,16 @@ The client's retry/manual-reconnect policy is separate from server retention.
 
 Network/game state stays in the single poll loop. Before opening the listener,
 the server starts one isolated log writer. The event loop writes sanitized,
-length-limited records to a bounded nonblocking pipe; the writer handles
-`server.log` (rotating to `server.log.1` at 2 MiB for regular files), stdout
-and stderr. A full pipe drops new records. A blocked sink
+length-limited records to a bounded nonblocking pipe. The writer handles
+stdout, stderr and `server.log`. Before a new line would push a regular log file
+over 2 MiB, the writer renames it to `server.log.1` and opens a new file. If the
+rename fails, it continues appending to the original file and retries on a later
+write after a one-second cooldown. A full pipe drops new records. A blocked sink
 therefore cannot stall clients or cause unbounded memory growth, but logs are
 best effort during overload or output failures. Shutdown gives the writer a
 short drain interval, then terminates it if necessary. The writer leaves the
-terminal's process group, so Ctrl-C stops only the server and the records written
-during shutdown are kept. Logger setup failure disables logging rather than
+terminal's process group so it can drain queued records after Ctrl-C.
+Logger setup failure disables logging instead of
 falling back to blocking output. The log begins with `Server started on
 ip:port, rooms=N, max_players=N` and ends with `Server stopped`.
 Normal logs identify the player login and room for registration/login, readiness,
@@ -252,26 +256,28 @@ Rejected commands and invalid headers are recorded without raw payloads or passw
 ## Validation
 
 The Python client also validates game-state transitions. START requires a room
-and a new game; ordinary UPDATE requires an active, unpaused game, the announced
-symbol's turn and an empty cell. Each UPDATE consumes the announced TURN, so a
+and a new game. An ordinary UPDATE requires an active, unpaused game, the announced
+symbol's turn and an empty cell. Each live move consumes the announced TURN, so a
 second UPDATE cannot be accepted without the next valid TURN. TURN must match
 the X/O counts (X starts) and cannot continue a won or full board.
 
-Recovery is distinct: active/paused STATE permits RESTORE, followed by unique
-UPDATE cells in row order, then TURN. These cells are staged, not treated as live
-moves, and committed only after the complete position is validated. A malformed
+During recovery an active or paused STATE permits RESTORE. The server may send
+several consecutive UPDATE messages in row order before TURN and TIMER. The client
+stages these cells and accepts the board only after validating the position. A malformed
 snapshot, wrong turn, occupied cell or move outside the game closes the client's
 transport on the first violation. Later events already queued from that transport
-are not applied. Cached timeout RESULT before GENERAL on reauthentication remains
-valid. There is no new wire field or dependency.
+are not applied. The protocol allows a retained result before GENERAL on reauthentication.
+If a second disconnection interrupts a restore before TURN, the current client can
+reject that result because it is still waiting for the previous snapshot.
 
 Online clients log connection/recovery, player/room/game state and validation
 failures to `~/.tictactoe/client.log` (1 MiB rotation, two backups). File I/O errors
 fall back to console output. Raw frames, passwords and session keys are excluded.
 
-`ctest --test-dir server/build --output-on-failure` runs stdlib Python TCP checks.
-The real-clock timeout test takes about 123 seconds; `-LE slow` excludes it for
-a quick local run. The full suite checks frames, limits, slow readers, descriptor
+Run `(cd server/build && ctest --output-on-failure)` from the repository root.
+CMake 3.20+ also supports `ctest --test-dir server/build --output-on-failure`.
+The real-clock timeout test takes about 123 seconds. Use `-LE slow` to skip both
+long tests. The full suite checks frames, limits, slow readers, descriptor
 exhaustion, identity ownership, win/draw/leave, reconnect and final expiry.
 Optional external InTCPtor check, after separately building that tool:
 
