@@ -1,12 +1,31 @@
-"""CustomTkinter client for the 10x10, five-in-a-row game."""
+"""CustomTkinter client for the 10x10, five-in-a-row game.
+
+File: client/app.py
+Author: Maksym Mazur
+Project: KIV/UPS - Network Tic-Tac-Toe (10x10, five-in-a-row)
+"""
 
 from __future__ import annotations
 
+import argparse
 import sys
 import time
-import tkinter as tk
 from pathlib import Path
 
+
+def _parse_args(argv: list[str]) -> None:
+    """Parse CLI options (-h/--help) before loading GUI libraries or opening logs."""
+    parser = argparse.ArgumentParser(
+        prog="tictactoe-client",
+        description="Graphical client for KIV/UPS Tic-Tac-Toe (10x10, five in a row).",
+    )
+    parser.parse_args(argv)
+
+
+if __name__ == "__main__":
+    _parse_args(sys.argv[1:])
+
+import tkinter as tk
 import customtkinter as ctk
 
 if __package__:
@@ -53,6 +72,7 @@ SERVER_MESSAGES = {
 
 CONNECTION_MESSAGES = {
     "server_unavailable": "Server unavailable. Check Server settings, then press Retry.",
+    "no_response": "Server did not respond. Check Server settings, then press Retry.",
     "session_busy": "Previous connection is still closing. Wait a moment, then press Retry.",
     "recovery_expired": "Reconnection timed out. Press Reconnect to try again.",
     "protocol_error": "Server response not recognized. Check the server version, then try again.",
@@ -820,7 +840,8 @@ class TicTacToeApp(ctk.CTk):
         if self.connection_state in ("connecting", "reconnecting"):
             seconds = (max(0, int(self._recovery_deadline - time.monotonic() + .999))
                        if self._recovery_deadline is not None else None)
-            return "Restoring the connection automatically…" + (
+            base = self._notice_text() or "Restoring the connection automatically…"
+            return base + (
                 f"\nRetry time: {seconds // 60}:{seconds % 60:02d}" if seconds is not None else "")
         if self.game.opponent_status == "LONG_LOSS":
             return "Opponent is offline. Waiting for reconnection."
@@ -1053,31 +1074,40 @@ class TicTacToeApp(ctk.CTk):
             self._next_room_request = 0.0
             self.notice = ""
             # GUEST_OK can precede the reconnect STATE/RESTORE/TURN batch.
-            self.game.turn = None
-            self.game.pending_move = None
+            self.game.reset_pending_restore()
             self._set_connection_text("Connected as " + self.settings["name"]
                                       if self.settings["name"] else "Connected to server", MUTED)
             self._request_rooms()
         elif state == "connecting":
             self.notice = ("Previous connection is closing. Retrying automatically…"
                            if reason == "session_busy" else
+                           "Server did not respond. Retrying automatically… Cancel to check Server settings."
+                           if reason == "no_response" else
                            "Server unavailable. Retrying automatically… Cancel to check Server settings."
                            if reason == "server_unavailable" else "Connecting… Please wait, or press Cancel.")
             self._set_connection_text("Connecting to server…", MUTED)
         elif state == "reconnecting":
-            self.notice = ""
             self.pending_action = self.pending_join = None
-            self.game.turn = None
-            self.game.pending_move = None
-            self._set_connection_text("Reconnecting automatically… Please wait.", MUTED)
+            self.game.reset_pending_restore()
+            if reason == "request_timeout":
+                self.notice = "Server did not respond to your request. Reconnecting automatically…"
+                self._set_connection_text("No response · Reconnecting…", AMBER_INK)
+            elif reason == "server_timeout":
+                self.notice = "Server stopped responding. Reconnecting automatically…"
+                self._set_connection_text("No response · Reconnecting…", AMBER_INK)
+            else:
+                self.notice = ""
+                self._set_connection_text("Reconnecting automatically… Please wait.", MUTED)
         elif state == "manual":
-            self.game.turn = None
-            self.game.pending_move = None
-            if reason in ("server_unavailable", "session_busy") and self._resume_room:
+            self.pending_action = self.pending_join = None
+            self.game.reset_pending_restore()
+            if reason in ("server_unavailable", "no_response", "session_busy",
+                          "request_timeout", "server_timeout") and self._resume_room:
                 reason = "recovery_expired"
             self.notice = CONNECTION_MESSAGES.get(reason, message or self.notice)
             self._set_connection_text({
                 "server_unavailable": "Server unavailable · Reconnect",
+                "no_response": "Server did not respond · Reconnect",
                 "recovery_expired": "Recovery timed out · Reconnect",
                 "session_busy": "Previous connection busy · Reconnect",
                 "protocol_error": "Check server version · Reconnect",
@@ -1312,8 +1342,10 @@ class TicTacToeApp(ctk.CTk):
         ctk.set_widget_scaling(1.0)
 
 
-def main() -> None:
+def main(argv: list[str] | None = None) -> None:
     """Open the journal and run the window until it is closed."""
+    if argv is not None:
+        _parse_args(argv)
     configure_logging()
     logger.info("application_started")
     try:

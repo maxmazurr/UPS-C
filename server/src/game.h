@@ -1,3 +1,9 @@
+/**
+ * @file game.h
+ * @brief Pure 10x10 five-in-a-row Tic-Tac-Toe game state and rules interface.
+ * @author Maksym Mazur
+ * @project KIV/UPS - Network Tic-Tac-Toe (10x10, five-in-a-row)
+ */
 #ifndef SERVER_GAME_H
 #define SERVER_GAME_H
 

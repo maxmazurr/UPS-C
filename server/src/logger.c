@@ -1,3 +1,9 @@
+/**
+ * @file logger.c
+ * @brief Isolated pipe-backed logger child process with sanitization and 2 MiB log rotation.
+ * @author Maksym Mazur
+ * @project KIV/UPS - Network Tic-Tac-Toe (10x10, five-in-a-row)
+ */
 #define _POSIX_C_SOURCE 200809L
 #include "logger.h"
 

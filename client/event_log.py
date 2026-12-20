@@ -1,4 +1,9 @@
-"""Small bounded application journal; never record raw protocol/auth payloads."""
+"""Small bounded application journal; never record raw protocol/auth payloads.
+
+File: client/event_log.py
+Author: Maksym Mazur
+Project: KIV/UPS - Network Tic-Tac-Toe (10x10, five-in-a-row)
+"""
 from __future__ import annotations
 
 import logging

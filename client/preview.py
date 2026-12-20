@@ -1,8 +1,24 @@
-"""Online client entry point; --demo opens a clickable, socket-free UI preview."""
+"""Online client entry point; --demo opens a clickable, socket-free UI preview.
+
+File: client/preview.py
+Author: Maksym Mazur
+Project: KIV/UPS - Network Tic-Tac-Toe (10x10, five-in-a-row)
+"""
 from __future__ import annotations
 
+import argparse
 import sys
 from pathlib import Path
+
+_PREVIEW_DEMO = False
+if __name__ == "__main__":
+    _parser = argparse.ArgumentParser(
+        prog="tictactoe-preview",
+        description="Launch the online Tic-Tac-Toe client or the offline UI demo.",
+    )
+    _parser.add_argument("--demo", action="store_true",
+                         help="Open the local socket-free UI demonstration")
+    _PREVIEW_DEMO = _parser.parse_args().demo
 
 import customtkinter as ctk
 
@@ -325,7 +341,7 @@ class InterfaceDemo(PaperPreview):
 
 
 if __name__ == "__main__":
-    if "--demo" in sys.argv[1:]:
+    if _PREVIEW_DEMO:
         InterfaceDemo().mainloop()
     else:
         main()

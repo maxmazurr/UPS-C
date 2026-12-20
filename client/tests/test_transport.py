@@ -1,5 +1,8 @@
 """Trust-boundary checks through a real local TCP socket."""
+import pathlib
 import socket
+import subprocess
+import sys
 import threading
 import time
 import unittest
@@ -325,6 +328,125 @@ class TransportTests(unittest.TestCase):
             thread.join(5)
             self.assertFalse(thread.is_alive())
             self.assertEqual(errors, [])
+
+    def test_three_unrecognized_server_events_disconnect_as_protocol_error(self):
+        for junk_frames in (
+            [encode_frame(99, "FOO") + b"\n"] * 3,
+            [encode_frame(5, "UNKNOWN_SUBTYPE;1") + b"\n"] * 3,
+            [encode_frame(5, "1;BOGUS_ACK_CODE") + b"\n"] * 3,
+        ):
+            with self.subTest(sample=junk_frames[0]):
+                listener = socket.socket()
+                listener.bind(("127.0.0.1", 0))
+                listener.listen()
+                listener.settimeout(4)
+                errors = []
+
+                def serve():
+                    try:
+                        with listener.accept()[0] as peer:
+                            peer.settimeout(4)
+                            peer.recv(4096)
+                            peer.sendall(encode_frame(7, "1;GUEST_OK") + b"\n" + b"".join(junk_frames))
+                            while peer.recv(4096):
+                                pass
+                    except (ConnectionResetError, ConnectionAbortedError):
+                        pass
+                    except Exception as exc:
+                        errors.append(exc)
+                    finally:
+                        listener.close()
+
+                thread = threading.Thread(target=serve)
+                thread.start()
+                client = NetworkClient("127.0.0.1", listener.getsockname()[1])
+                events = []
+                try:
+                    self.assertTrue(client.start_guest("Alice", "d" * 64))
+                    deadline = time.monotonic() + 4
+                    while time.monotonic() < deadline:
+                        events.extend(client.drain_events())
+                        if any(e.kind == "status" and e.data.get("state") == "manual" for e in events):
+                            break
+                        time.sleep(0.01)
+                    self.assertTrue(any(e.kind == "error" and "unrecognized" in str(e.data.get("message", ""))
+                                        for e in events), events)
+                    self.assertTrue(any(e.kind == "status" and e.data.get("state") == "manual"
+                                        and e.data.get("reason") == "protocol_error"
+                                        for e in events), events)
+                finally:
+                    client.close()
+                    thread.join(4)
+                    self.assertFalse(thread.is_alive())
+                    self.assertEqual(errors, [])
+
+    def test_unanswered_request_triggers_request_timeout_even_with_pongs(self):
+        listener = socket.socket()
+        listener.bind(("127.0.0.1", 0))
+        listener.listen()
+        listener.settimeout(5)
+        port = listener.getsockname()[1]
+        request_seen = threading.Event()
+        errors = []
+
+        def serve():
+            try:
+                with listener.accept()[0] as peer:
+                    peer.settimeout(4)
+                    peer.recv(4096)
+                    peer.sendall(encode_frame(7, "1;GUEST_OK") + b"\n")
+                    data = peer.recv(4096)
+                    if b"Lobby1" in data:
+                        request_seen.set()
+                    # Reply only with PONG (never JOIN_OK) to verify per-request timeout.
+                    peer.sendall(encode_frame(6, "1;PONG") + b"\n")
+                    try:
+                        while peer.recv(4096):
+                            pass
+                    except OSError:
+                        pass
+            except Exception as exc:
+                errors.append(exc)
+            finally:
+                listener.close()
+
+        thread = threading.Thread(target=serve)
+        thread.start()
+        client = NetworkClient("127.0.0.1", port)
+        events = []
+        try:
+            with patch("client.network.REQUEST_TIMEOUT_SECONDS", 0.25):
+                self.assertTrue(client.start_guest("Alice", "e" * 64))
+                deadline = time.monotonic() + 3
+                while not client.connected and time.monotonic() < deadline:
+                    events.extend(client.drain_events())
+                    time.sleep(0.01)
+                self.assertTrue(client.connected)
+                self.assertTrue(client.join_room("Lobby1"))
+                self.assertTrue(request_seen.wait(3))
+                deadline = time.monotonic() + 3
+                while time.monotonic() < deadline:
+                    events.extend(client.drain_events())
+                    if any(e.kind == "status" and e.data.get("state") == "reconnecting"
+                           and e.data.get("reason") == "request_timeout" for e in events):
+                        break
+                    time.sleep(0.01)
+                self.assertTrue(any(e.kind == "status" and e.data.get("state") == "reconnecting"
+                                    and e.data.get("reason") == "request_timeout"
+                                    for e in events), events)
+        finally:
+            client.close()
+            thread.join(4)
+            self.assertFalse(thread.is_alive())
+            self.assertEqual(errors, [])
+
+    def test_client_cli_help_exits_zero(self):
+        root = pathlib.Path(__file__).resolve().parents[2]
+        for args in ([sys.executable, "-m", "client.app", "--help"],
+                     [sys.executable, str(root / "client" / "preview.py"), "--help"]):
+            result = subprocess.run(args, cwd=root, capture_output=True, text=True, timeout=10)
+            self.assertEqual(result.returncode, 0, (args, result.stderr))
+            self.assertIn("usage:", result.stdout.lower(), result.stdout)
 
 
 if __name__ == "__main__":

@@ -1,3 +1,9 @@
+/**
+ * @file state.c
+ * @brief Server session/room lifecycle, broadcasts, reconnect restoration, and match timers.
+ * @author Maksym Mazur
+ * @project KIV/UPS - Network Tic-Tac-Toe (10x10, five-in-a-row)
+ */
 #include "server.h"
 #include "logger.h"
 

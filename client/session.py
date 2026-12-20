@@ -1,4 +1,9 @@
-"""One saved guest identity; no account, password or database is needed."""
+"""One saved guest identity; no account, password or database is needed.
+
+File: client/session.py
+Author: Maksym Mazur
+Project: KIV/UPS - Network Tic-Tac-Toe (10x10, five-in-a-row)
+"""
 from __future__ import annotations
 
 import json

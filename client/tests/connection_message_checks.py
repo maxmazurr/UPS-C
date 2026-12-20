@@ -122,6 +122,37 @@ class ConnectionMessageChecks(unittest.TestCase):
         self.state(-1)
         self.assertNotIn('restarted', app._notice_text())
 
+    def test_request_timeout_unlocks_controls_and_reports_no_response(self):
+        app = self.app
+        app.client.connected = True
+        app._handle_status({'state': 'connected'})
+        app.pending_action = 'join:Lobby1'
+        app.pending_join = 'Lobby1'
+        app._handle_status({'state': 'reconnecting', 'reason': 'request_timeout'})
+        self.assertIsNone(app.pending_action)
+        self.assertIsNone(app.pending_join)
+        self.assertIn('did not respond', app.notice)
+        self.state()
+        app._handle_status({'state': 'reconnecting', 'reason': 'request_timeout'})
+        self.assertIn('did not respond', app.opponent_status.cget('text'))
+
+    def test_interrupted_restore_reconnect_accepts_pending_end(self):
+        app = self.app
+        app.client.connected = True
+        self.state()
+        app._handle_frame(ServerEvent('restore', 5, {'symbol': 'X'}))
+        app._handle_frame(ServerEvent('update', 5, {'row': 0, 'column': 0, 'symbol': 'X'}))
+        # Connection drops before TURN arrives, then reconnects to a retained END;WIN.
+        app._handle_status({'state': 'reconnecting'})
+        app._handle_status({'state': 'connected'})
+        app._handle_frame(ServerEvent('end', 5, {'symbol': 'O', 'result': 'WIN'}))
+        self.state(-1)
+        self.assertEqual(app.connection_state, 'connected')
+        self.assertIsNone(app.current_room)
+        self.assertIsNotNone(app._result_board)
+        app._finish_result_view()
+        self.assertEqual(app.page, 'rooms')
+
 
 if __name__ == '__main__':
     unittest.main()

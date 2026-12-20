@@ -1,3 +1,9 @@
+/**
+ * @file protocol.h
+ * @brief HHTTT text framing constants, header parser, frame encoder, and field validators.
+ * @author Maksym Mazur
+ * @project KIV/UPS - Network Tic-Tac-Toe (10x10, five-in-a-row)
+ */
 #ifndef SERVER_PROTOCOL_H
 #define SERVER_PROTOCOL_H
 

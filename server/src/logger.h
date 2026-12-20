@@ -1,3 +1,9 @@
+/**
+ * @file logger.h
+ * @brief Asynchronous nonblocking server logging interface (stdout/stderr and server.log).
+ * @author Maksym Mazur
+ * @project KIV/UPS - Network Tic-Tac-Toe (10x10, five-in-a-row)
+ */
 #ifndef SERVER_LOGGER_H
 #define SERVER_LOGGER_H
 

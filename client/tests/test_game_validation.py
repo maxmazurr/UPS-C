@@ -174,6 +174,18 @@ class ServerMoveValidation(unittest.TestCase):
         won_full.turn = None
         self.rejected(won_full, "END;DRAW")
 
+    def test_interrupted_restore_reset_allows_retained_end_on_reconnect(self):
+        game = GameState()
+        apply(game, "STATE;0;Lobby1;0;peer;0;ONLINE;ACTIVE")
+        apply(game, "RESTORE;X")
+        apply(game, "UPDATE;0;0;X")
+        # Connection drops before TURN arrives; reconnecting resets pending restore state.
+        game.reset_pending_restore()
+        apply(game, "END;WIN;O")
+        self.assertEqual(game.phase, "FINISHED")
+        apply(game, "STATE;-1;GENERAL;0;;0;NONE;WAITING")
+        self.assertEqual(game.room_name, "GENERAL")
+
 
 if __name__ == "__main__":
     unittest.main()

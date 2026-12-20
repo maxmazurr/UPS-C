@@ -1,3 +1,9 @@
+/**
+ * @file commands.c
+ * @brief Protocol command handlers for authentication, lobby management, gameplay, and PING.
+ * @author Maksym Mazur
+ * @project KIV/UPS - Network Tic-Tac-Toe (10x10, five-in-a-row)
+ */
 #include "server.h"
 #include "logger.h"
 

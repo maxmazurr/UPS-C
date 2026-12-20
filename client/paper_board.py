@@ -1,4 +1,9 @@
-"""Cached generated notebook paper and event-driven pencil strokes."""
+"""Cached generated notebook paper and event-driven pencil strokes.
+
+File: client/paper_board.py
+Author: Maksym Mazur
+Project: KIV/UPS - Network Tic-Tac-Toe (10x10, five-in-a-row)
+"""
 from __future__ import annotations
 
 from functools import lru_cache

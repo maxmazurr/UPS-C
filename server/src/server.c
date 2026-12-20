@@ -1,3 +1,9 @@
+/**
+ * @file server.c
+ * @brief Single-threaded nonblocking poll() event loop, framing dispatch, and connection deadlines.
+ * @author Maksym Mazur
+ * @project KIV/UPS - Network Tic-Tac-Toe (10x10, five-in-a-row)
+ */
 #include "server.h"
 #include "logger.h"
 

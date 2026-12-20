@@ -1,4 +1,9 @@
-"""Static generated paper, shared image caches, and live ink lettering."""
+"""Static generated paper, shared image caches, and live ink lettering.
+
+File: client/paper_ui.py
+Author: Maksym Mazur
+Project: KIV/UPS - Network Tic-Tac-Toe (10x10, five-in-a-row)
+"""
 from __future__ import annotations
 
 from collections import OrderedDict

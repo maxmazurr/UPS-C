@@ -86,9 +86,74 @@ def extra_arguments_print_usage():
         assert not (pathlib.Path(temp) / "server.log").exists(), "usage error must not create server.log"
 
 
+def help_flag_prints_usage_and_exits_zero():
+    for flag in ("-h", "--help"):
+        with tempfile.TemporaryDirectory(prefix="ttt-help-") as temp:
+            code, output = run_to_exit([flag], temp)
+            assert code == 0, (flag, code, output)
+            for token in ("Usage:", "[config-file]", "--ip", "--port", "--rooms", "--max-players", "--config"):
+                assert token in output, (flag, token, output)
+            assert not (pathlib.Path(temp) / "server.log").exists(), "help must not create server.log"
+
+
+def cli_flags_override_config_and_work_without_file():
+    for with_file in (True, False):
+        with tempfile.TemporaryDirectory(prefix="ttt-cli-") as temp:
+            root = pathlib.Path(temp)
+            with socket.socket() as probe:
+                probe.bind(("127.0.0.1", 0))
+                port = probe.getsockname()[1]
+            if with_file:
+                (root / "config.txt").write_text("ip=0.0.0.0\nport=5000\nlobbies_count=5\nmax_players=20\n")
+                args = ["--ip", "127.0.0.1", f"--port={port}", "--rooms", "2", "--max-players=6"]
+            else:
+                args = ["-i", "127.0.0.1", "-p", str(port), "-r", "4", "-m", "10"]
+            with (root / "console.log").open("w") as console:
+                process = subprocess.Popen([BINARY, *args], cwd=root, stdout=console, stderr=console)
+                try:
+                    for _ in range(200):
+                        assert process.poll() is None, (root / "console.log").read_text(errors="replace")
+                        try:
+                            peer = Peer(port)
+                            break
+                        except OSError:
+                            time.sleep(.01)
+                    else:
+                        raise AssertionError("server did not listen on CLI-configured port")
+                    peer.request("06", "PING", "1;PONG")
+                    peer.close()
+                finally:
+                    process.terminate()
+                    process.wait(timeout=3)
+            assert process.returncode == 0, process.returncode
+            log = (root / "server.log").read_text()
+            expected = f"Server started on 127.0.0.1:{port}, rooms={2 if with_file else 4}, max_players={6 if with_file else 10}"
+            assert expected in log, log
+
+
+def invalid_cli_flags_rejected_without_log():
+    bad_invocations = (
+        ["--bogus"],
+        ["--ip", "not-an-ip"],
+        ["--port", "0"],
+        ["--port", "70000"],
+        ["--port"],
+        ["--rooms", "33"],
+        ["--max-players", "1025"],
+        ["--config", "a.conf", "b.conf"],
+    )
+    for args in bad_invocations:
+        with tempfile.TemporaryDirectory(prefix="ttt-badcli-") as temp:
+            code, output = run_to_exit(args, temp)
+            assert code == 1, (args, code, output)
+            assert "Usage:" in output, (args, output)
+            assert not (pathlib.Path(temp) / "server.log").exists(), (args, "must not create server.log")
+
+
 if __name__ == "__main__":
     for test in (config_path_argument_and_lifecycle_records, missing_config_names_the_file,
                  invalid_config_states_the_limits, occupied_port_is_explained,
-                 extra_arguments_print_usage):
+                 extra_arguments_print_usage, help_flag_prints_usage_and_exits_zero,
+                 cli_flags_override_config_and_work_without_file, invalid_cli_flags_rejected_without_log):
         test()
         print("PASS", test.__name__, flush=True)

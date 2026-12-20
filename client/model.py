@@ -1,4 +1,9 @@
-"""Small server-authoritative 10x10 game state model."""
+"""Small server-authoritative 10x10 game state model.
+
+File: client/model.py
+Author: Maksym Mazur
+Project: KIV/UPS - Network Tic-Tac-Toe (10x10, five-in-a-row)
+"""
 
 from __future__ import annotations
 
@@ -49,6 +54,13 @@ class GameState:
         """Forget the countdown."""
         self.timer_kind = self.timer_symbol = ""
         self.timer_deadline = None
+
+    def reset_pending_restore(self) -> None:
+        """Clear transient turn, in-flight move, and any interrupted RESTORE snapshot."""
+        self.turn = None
+        self.pending_move = None
+        self._restore_board = None
+        self._restore_expected = False
 
     def timer_seconds(self) -> int | None:
         """Seconds left on the current countdown, rounded up, or None."""

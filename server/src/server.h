@@ -1,3 +1,9 @@
+/**
+ * @file server.h
+ * @brief Core server state structures, protocol opcodes, timeouts, and module interfaces.
+ * @author Maksym Mazur
+ * @project KIV/UPS - Network Tic-Tac-Toe (10x10, five-in-a-row)
+ */
 #ifndef UPS_SERVER_H
 #define UPS_SERVER_H
 

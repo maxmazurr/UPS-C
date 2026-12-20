@@ -1,4 +1,9 @@
-"""Strict, dependency-free codec for the server's HHTTT TCP protocol."""
+"""Strict, dependency-free codec for the server's HHTTT TCP protocol.
+
+File: client/protocol.py
+Author: Maksym Mazur
+Project: KIV/UPS - Network Tic-Tac-Toe (10x10, five-in-a-row)
+"""
 
 from __future__ import annotations
 
@@ -12,6 +17,49 @@ MAX_PAYLOAD = 9999
 MAX_BUFFER = 65536
 _DIGITS = re.compile(r"^[0-9]+$")
 _FIELD_FORBIDDEN = ";[],"
+KNOWN_OPCODES = frozenset(range(8))
+OPPONENT_STATUS_ACKS = frozenset({
+    "OPP_SHORT_LOSS",
+    "OPP_LONG_LOSS",
+    "OPP_BACK",
+    "OPP_DISCONNECTED",
+})
+KNOWN_ACK_CODES = frozenset({
+    "REGISTER_OK",
+    "REGISTER_SUCCESS",
+    "LOGIN_OK",
+    "LOGIN_RECONNECT_OK",
+    "GUEST_OK",
+    "JOIN_OK",
+    "LEAVE_OK",
+    "READY_OK",
+    "MOVE_OK",
+    "PONG",
+    "USER_ALREADY_LOGGED_IN",
+    "USER_ALREADY_EXISTS",
+    "REGISTRATION_LIMIT_REACHED",
+    "REGISTRATION_FULL",
+    "USER_NOT_FOUND",
+    "INVALID_CREDENTIALS",
+    "USER_HAS_ALREADY_LOGGED_IN_VIA_ANOTHER_CLIENT",
+    "NAME_IN_USE",
+    "SESSION_IN_USE",
+    "SERVER_FULL",
+    "UNAUTHORIZED",
+    "RATE_LIMITED",
+    "LOBBY_NOT_FOUND",
+    "YOU_ARE_ALREADY_IN_ANOTHER_LOBBY",
+    "LOBBY_IS_FULL",
+    "USER_NOT_IN_LOBBY",
+    "GAME_ALREADY_STARTED",
+    "GAME_NOT_STARTED",
+    "NOT_YOUR_TURN",
+    "INVALID_MOVE",
+    "UNKNOWN_GAME_SUBTYPE",
+    "INVALID_PING_FORMAT",
+    "INVALID_MESSAGE_FORMAT",
+    "UNKNOWN_OPCODE",
+}) | OPPONENT_STATUS_ACKS
 
 
 class ProtocolError(ValueError):
@@ -303,6 +351,16 @@ def parse_server_frame(frame: Frame) -> ServerEvent:
             return ServerEvent("end", frame.opcode, {"result": "WIN", "symbol": parts[2]})
         raise ProtocolError("invalid END event")
 
-    # A well-framed printable-ASCII event unknown to this client is safe to ignore.
+    # A well-framed printable-ASCII event unknown to this client is tagged for counting.
     return ServerEvent("unknown", frame.opcode, {"subtype": subtype})
+
+
+def is_recognized_server_event(event: ServerEvent) -> bool:
+    """Return True only for known server events and documented ACK codes/opcodes."""
+    if event.kind == "unknown":
+        return False
+    if event.kind == "ack":
+        return (event.opcode in KNOWN_OPCODES
+                and str(event.data.get("message", "")) in KNOWN_ACK_CODES)
+    return True
 

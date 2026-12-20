@@ -1,3 +1,9 @@
+/**
+ * @file connection.h
+ * @brief Per-client nonblocking TCP connection state, bounded buffers, and rate-limit API.
+ * @author Maksym Mazur
+ * @project KIV/UPS - Network Tic-Tac-Toe (10x10, five-in-a-row)
+ */
 #ifndef SERVER_CONNECTION_H
 #define SERVER_CONNECTION_H
 

@@ -1,3 +1,9 @@
+/**
+ * @file protocol.c
+ * @brief Zero-allocation HHTTT frame header validation, encoding, field splitting, and integer parsing.
+ * @author Maksym Mazur
+ * @project KIV/UPS - Network Tic-Tac-Toe (10x10, five-in-a-row)
+ */
 #include "protocol.h"
 
 #include <limits.h>

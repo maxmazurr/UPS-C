@@ -1,4 +1,9 @@
-"""Single-threaded socket worker and bounded event/command seam for the GUI."""
+"""Single-threaded socket worker and bounded event/command seam for the GUI.
+
+File: client/network.py
+Author: Maksym Mazur
+Project: KIV/UPS - Network Tic-Tac-Toe (10x10, five-in-a-row)
+"""
 
 from __future__ import annotations
 
@@ -13,12 +18,31 @@ from .event_log import logger
 
 from .protocol import (
     MAX_BUFFER,
+    OPPONENT_STATUS_ACKS,
     FrameDecoder,
     ProtocolError,
+    ServerEvent,
     encode_frame,
+    is_recognized_server_event,
     parse_server_frame,
     validate_field,
 )
+
+INVALID_SERVER_MESSAGE_LIMIT = 3
+PING_INTERVAL_SECONDS = 5.0
+SILENCE_TIMEOUT_SECONDS = 15.0
+AUTH_TIMEOUT_SECONDS = 10.0
+REQUEST_TIMEOUT_SECONDS = 8.0
+
+
+def _matches_pending_request(opcode: int, event: ServerEvent) -> bool:
+    """True when an incoming server event answers a pending client request."""
+    if opcode == 2:
+        return event.kind == "room_list" or (event.kind == "ack" and event.opcode == 2)
+    if opcode == 5:
+        return (event.kind == "ack" and event.opcode == 5
+                and str(event.data.get("message", "")) not in OPPONENT_STATUS_ACKS)
+    return event.kind == "ack" and event.opcode == opcode
 
 
 @dataclass(frozen=True)
@@ -284,21 +308,29 @@ class NetworkClient:
                         )
                     auth_started = time.monotonic()
                     last_received = auth_started
-                    next_ping = auth_started + 5.0
+                    next_ping = auth_started + PING_INTERVAL_SECONDS
+                    invalid_messages = 0
+                    pending_requests: list[tuple[int, float]] = []
 
                     while not self._stop.is_set():
                         now = time.monotonic()
-                        auth_deadline = auth_started + 20.0
+                        auth_deadline = auth_started + AUTH_TIMEOUT_SECONDS
                         if retry_deadline is not None:
                             auth_deadline = min(auth_deadline, retry_deadline)
-                        if authenticated_here and now - last_received > 15.0:
+                        if authenticated_here and now - last_received > SILENCE_TIMEOUT_SECONDS:
+                            failure_reason = "server_timeout"
                             raise TimeoutError("server is not responding")
+                        if (authenticated_here and pending_requests
+                                and now - pending_requests[0][1] >= REQUEST_TIMEOUT_SECONDS):
+                            failure_reason = "request_timeout"
+                            raise TimeoutError("server did not respond to the request")
                         if not authenticated_here and now >= auth_deadline:
+                            failure_reason = "no_response"
                             raise TimeoutError("server did not confirm the connection")
 
                         if authenticated_here and now >= next_ping:
                             outgoing.extend(encode_frame(6, "PING"))
-                            next_ping = now + 5.0
+                            next_ping = now + PING_INTERVAL_SECONDS
 
                         if authenticated_here:
                             while True:
@@ -310,9 +342,15 @@ class NetworkClient:
                                 if len(outgoing) + len(encoded) > MAX_BUFFER:
                                     raise ProtocolError("client output buffer exceeded 64 KiB")
                                 outgoing.extend(encoded)
+                                pending_requests.append((opcode, now))
 
-                        next_deadline = (min(next_ping, last_received + 15.0) if authenticated_here
-                                         else auth_deadline)
+                        if authenticated_here:
+                            next_deadline = min(next_ping, last_received + SILENCE_TIMEOUT_SECONDS)
+                            if pending_requests:
+                                next_deadline = min(next_deadline,
+                                                    pending_requests[0][1] + REQUEST_TIMEOUT_SECONDS)
+                        else:
+                            next_deadline = auth_deadline
                         if wake_r is not None:
                             timeout = max(0.0, min(2.0, next_deadline - now))
                             read_list = [sock, wake_r]
@@ -337,9 +375,10 @@ class NetworkClient:
                                 raise ConnectionError("connection closed by the server")
                             for frame in decoder.feed(chunk) if chunk is not None else ():
                                 event = parse_server_frame(frame)
-                                last_received = time.monotonic()
                                 if not authenticated_here:
+                                    last_received = time.monotonic()
                                     if retry_deadline is not None and last_received >= retry_deadline:
+                                        failure_reason = "no_response"
                                         raise TimeoutError("server did not confirm the connection")
                                     if frame.opcode != expected_opcode or event.kind != "ack":
                                         raise ProtocolError("unexpected response before login")
@@ -382,6 +421,19 @@ class NetworkClient:
                                     )
                                     ever_authenticated = True
                                     retry_deadline = None
+                                else:
+                                    if not is_recognized_server_event(event):
+                                        invalid_messages += 1
+                                        logger.warning("unrecognized_server_event count=%d opcode=%d kind=%s",
+                                                       invalid_messages, frame.opcode, event.kind)
+                                        if invalid_messages >= INVALID_SERVER_MESSAGE_LIMIT:
+                                            raise ProtocolError("too many unrecognized server messages")
+                                        continue
+                                    last_received = time.monotonic()
+                                    for index, (req_opcode, _) in enumerate(pending_requests):
+                                        if _matches_pending_request(req_opcode, event):
+                                            del pending_requests[index]
+                                            break
                                 self._post("frame", event=event)
                         if writable:
                             try:
@@ -421,7 +473,9 @@ class NetworkClient:
                         self._post(
                             "status",
                             state="reconnecting",
+                            reason=failure_reason,
                             seconds=max(0, int(remaining)),
+                            message=str(exc),
                         )
                     else:
                         self._post("status", state="connecting", reason=failure_reason, message=str(exc))

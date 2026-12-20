@@ -1,3 +1,9 @@
+/**
+ * @file game.c
+ * @brief Server-authoritative 10x10 five-in-a-row board logic, win detection, and draw checks.
+ * @author Maksym Mazur
+ * @project KIV/UPS - Network Tic-Tac-Toe (10x10, five-in-a-row)
+ */
 #include "game.h"
 
 #include <string.h>

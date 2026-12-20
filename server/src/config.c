@@ -1,3 +1,9 @@
+/**
+ * @file config.c
+ * @brief Strict key=value configuration loader and numeric setting parser.
+ * @author Maksym Mazur
+ * @project KIV/UPS - Network Tic-Tac-Toe (10x10, five-in-a-row)
+ */
 #include "config.h"
 
 #include <arpa/inet.h>
@@ -23,23 +29,36 @@ static char *trim(char *text)
     return text;
 }
 
-/* All accepted settings are positive; zero also marks a missing/invalid value.
- * Checking before multiplication rejects overflow without accepting prefixes.
- */
-static int parse_number(const char *text, int maximum)
+/* Parse a positive decimal integer in [1, maximum], checking before
+ * multiplication so overflow and trailing suffixes are rejected. */
+bool config_parse_int(const char *text, int maximum, int *out)
 {
+    if (text == NULL || *text == '\0' || maximum < 1 || out == NULL) {
+        return false;
+    }
     int value = 0;
     for (; *text != '\0'; ++text) {
         if (*text < '0' || *text > '9') {
-            return 0;
+            return false;
         }
         int digit = *text - '0';
         if (value > (maximum - digit) / 10) {
-            return 0;
+            return false;
         }
         value = value * 10 + digit;
     }
-    return value <= maximum ? value : 0;
+    if (value < 1 || value > maximum) {
+        return false;
+    }
+    *out = value;
+    return true;
+}
+
+/* All accepted settings are positive; zero also marks a missing/invalid value. */
+static int parse_number(const char *text, int maximum)
+{
+    int value = 0;
+    return config_parse_int(text, maximum, &value) ? value : 0;
 }
 
 /* Store one key=value line. Comments, unknown keys and keys

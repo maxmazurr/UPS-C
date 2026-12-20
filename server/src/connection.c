@@ -1,3 +1,9 @@
+/**
+ * @file connection.c
+ * @brief Bounded socket input/output queues, partial write flushing, and token-bucket rate limiting.
+ * @author Maksym Mazur
+ * @project KIV/UPS - Network Tic-Tac-Toe (10x10, five-in-a-row)
+ */
 #include "connection.h"
 
 #include <errno.h>
